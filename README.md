@@ -256,6 +256,7 @@ for the SSA pipeline end to end.
 - [x] **v0.9** — Performance audit (RPO worklist, state shrink, CFG optimization, Display impls, idiomatic Rust)
 - [x] **v0.10** — Packet/XDP simulator (Part A: `xdp` subcommand, `xdp_md` staging, `PacketPtr` verifier, 5 fixtures + 3 packets), SSA construction + optimization passes (Part B: `ebpf-ssa` crate, `optimize` subcommand, run-equivalence oracle, 4 fixtures), SSA pipeline −34% instructions (liveness bundle, DCE early-out, `ConstTable`, `BlockMeta`)
 - [x] **v0.11** — Real `.o` linking (map-fd reloc resolution, `MapDesc.name`, `inspect` reloc + BTF blocks, 2 clang-built objects) + bounded-loop contract (termination-budget pins, accepted-but-over-budget gap fixtures) + SSA miscompile fixes
+- [x] **v0.12** — Iteration-bound enforcement (proven trip counts, step-budget fit, `UnboundedLoop`/`LoopBudgetExceeded`) + data-section relocs (`.rodata`/`.data` capture, read-only data region, `DataPtr`, 2 clang-built objects) + stride-provenance fix
 - **v1.0** — Real-world compatibility (BTF, relocs, bounded loops)
 
 ## Contributing
