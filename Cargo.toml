@@ -47,7 +47,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 insta = "1.48.0" # keep in lockstep with the `cargo-insta` binary (snapshot metadata behavior drifts otherwise)
 proptest = "1.11.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 # Floor workaround: sharded-slab 0.1.4 uses
 # `__lazy_static_internal` (exists since lazy_static 1.1) but allows
 # lazy_static 1.0.0, which minimal-versions resolution picks and then

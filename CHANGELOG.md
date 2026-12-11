@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Dependencies: bump `serde_json` to 1.0.157 for RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (`cargo deny check`
+  advisories green).
+
 ## [0.12.0] - 2026-12-12
 
 ### Added
