@@ -112,7 +112,6 @@ fn enforce_loop_bounds_inner(
     // `totals[j]` lookup below always hits — failure returns early).
     let mut order: Vec<usize> = (0..loops.len()).collect();
     order.sort_by_key(|&i| loops[i].body.len());
-
     let mut totals: Vec<Option<u128>> = vec![None; loops.len()];
     let mut out = Vec::with_capacity(loops.len());
     for i in order {
@@ -149,6 +148,7 @@ pub fn ensure_calls_outside_loops(
     if call_sites.is_empty() || !ebpf_cfg::has_back_edge(cfg) {
         return Ok(());
     }
+
     let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
     let (loops, _) = natural_loops(cfg, entry);
     for loop_desc in loops {
@@ -195,6 +195,7 @@ fn natural_loops(cfg: &Cfg, entry: NodeIndex) -> (Vec<NaturalLoop>, Dominators<N
         if !reachable.contains(&edge.source()) {
             continue;
         }
+
         let (latch, header) = (edge.source(), edge.target());
         if latch != header && !dominates(header, latch) {
             continue;
@@ -203,7 +204,6 @@ fn natural_loops(cfg: &Cfg, entry: NodeIndex) -> (Vec<NaturalLoop>, Dominators<N
         let mut body = HashSet::new();
         let mut stack = vec![latch];
         body.insert(header);
-
         while let Some(node) = stack.pop() {
             if !body.insert(node) {
                 continue;
@@ -327,7 +327,6 @@ fn infer_traversals(
     else {
         return Err(unbounded(desc, header_bb.start.0, "unattributable header"));
     };
-
     for edge in cfg.graph.edges(desc.header) {
         if !desc.body.contains(&edge.target()) {
             continue;

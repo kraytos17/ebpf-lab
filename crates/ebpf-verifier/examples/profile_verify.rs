@@ -30,6 +30,7 @@ fn wide_program() -> Vec<u8> {
         bytes.extend_from_slice(&imm.to_le_bytes());
         bytes.extend_from_slice(&[0x0f, 0x00, 0, 0, 0, 0, 0, 0]);
     }
+
     bytes.extend_from_slice(&[0x95, 0, 0, 0, 0, 0, 0, 0]);
     bytes
 }
@@ -111,6 +112,7 @@ fn main() {
         max_loop_steps: None,
         call_sites: Vec::new(),
     };
+
     let map_cfgacc = run_case(&map_insns, &map_config, 3_000_000);
     let xdp_bytes = fixture("xdp_ethertype_pass.bin");
     let xdp_insns = ebpf_isa::decode_program(&xdp_bytes).expect("xdp fixture decodes");
@@ -122,6 +124,7 @@ fn main() {
         max_loop_steps: None,
         call_sites: Vec::new(),
     };
+
     let xdp_cfgacc = run_case(&xdp_insns, &xdp_config, 3_000_000);
     println!("map_pc={map_cfgacc} xdp_pc={xdp_cfgacc}");
 }

@@ -229,7 +229,7 @@ impl DecodedProgram {
 
 /// Load and decode every program in `path` (ELF `.o` or flat `.bin`).
 fn load_decoded(path: &Path) -> anyhow::Result<Vec<DecodedProgram>> {
-    load_programs(path)?.into_iter().map(DecodedProgram::decode).collect()
+    load_programs(path)?.into_iter().map(|prog| DecodedProgram::decode(prog, Vec::new())).collect()
 }
 
 /// Build a `.maps` symbol-name → fd table from `--maps` descriptors.
@@ -482,11 +482,11 @@ fn cmd_run(path: &Path, trace: bool, maps: Option<&PathBuf>) -> anyhow::Result<(
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+
         vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);
         }
-
         if !trace {
             match vm.run(DEFAULT_MAX_STEPS) {
                 Ok(code) => println!("exit: {code}"),
@@ -565,12 +565,14 @@ fn cmd_xdp(
             call_sites: prog.call_sites.clone(),
             ..config.clone()
         };
+
         let cfg = ebpf_cfg::build_cfg(&prog.insns)
             .with_context(|| format!("building CFG for `{}`", prog.meta.name))?;
         if let Err(e) = ebpf_verifier::verify_with_config(&prog.insns, &cfg, &config) {
             println!("rejected: {e}");
             continue;
         }
+
         // Verified: stage the packet and step manually so `--trace` can
         // annotate packet loads with decoded header fields.
         let call_sites = prog.call_sites.clone();
@@ -579,6 +581,7 @@ fn cmd_xdp(
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+
         vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);

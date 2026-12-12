@@ -403,8 +403,19 @@ pub fn build_cfg_with_entries(insns: &[Insn], entries: &[Pc]) -> Result<Cfg, Cfg
 
     let (slot_of, decoded_of_slot) = slot_maps(insns);
     let targets = jump_targets(insns, &slot_of, &decoded_of_slot)?;
-    let leaders = collect_leaders(insns, &targets);
+    let mut leaders = collect_leaders(insns, &targets);
+    for &entry in entries {
+        if entry.0 >= insns.len() {
+            return Err(CfgError::JumpOutOfBounds {
+                pc: u32::try_from(insns.len()).unwrap_or(u32::MAX),
+                target: i64::try_from(entry.0).unwrap_or(i64::MAX),
+            });
+        }
+        leaders.push(entry);
+    }
 
+    leaders.sort_unstable();
+    leaders.dedup();
     // Each leader pairs with the next leader (or the program end) to form one
     // block range; computing the ranges up front avoids rescanning the list.
     let end_of_program = Pc(insns.len());

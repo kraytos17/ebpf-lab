@@ -553,6 +553,7 @@ impl Vm {
                 if !dst.is_frame_ptr() {
                     self.regs[dst] = result;
                 }
+
                 self.pc += 1;
                 StepResult::Continue
             }
@@ -561,6 +562,7 @@ impl Vm {
                 if !dst.is_frame_ptr() {
                     self.regs[dst] = result;
                 }
+
                 self.pc += 1;
                 StepResult::Continue
             }
@@ -568,6 +570,7 @@ impl Vm {
                 if !dst.is_frame_ptr() {
                     self.regs[dst] = imm;
                 }
+
                 self.pc += 1;
                 StepResult::Continue
             }
@@ -578,6 +581,7 @@ impl Vm {
                         if !dst.is_frame_ptr() {
                             self.regs[dst] = v;
                         }
+
                         self.pc += 1;
                         StepResult::Continue
                     }
@@ -629,7 +633,31 @@ impl Vm {
                 StepResult::Continue
             }
             ExecInsn::Call { func } => self.dispatch_helper(func),
-            ExecInsn::Exit => StepResult::Exit(self.regs[Reg(0)]),
+            ExecInsn::SubCall { target } => {
+                if self.call_stack.len() == MAX_CALL_FRAMES {
+                    return StepResult::Error(VmError::CallDepthExceeded {
+                        limit: MAX_CALL_FRAMES,
+                    });
+                }
+
+                self.call_stack.push(self.pc + 1);
+                let frame_pointer = self.memory.push_stack_frame();
+                self.regs[Reg(10)] = frame_pointer;
+                self.pc = usize::try_from(target).unwrap_or(usize::MAX);
+                StepResult::Continue
+            }
+            ExecInsn::Exit => {
+                if let Some(return_pc) = self.call_stack.pop() {
+                    if let Some(frame_pointer) = self.memory.pop_stack_frame() {
+                        self.regs[Reg(10)] = frame_pointer;
+                    }
+
+                    self.pc = return_pc;
+                    StepResult::Continue
+                } else {
+                    StepResult::Exit(self.regs[Reg(0)])
+                }
+            }
             ExecInsn::Trap(kind) => StepResult::Error(kind.into_error(self.pc)),
         }
     }

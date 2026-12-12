@@ -292,7 +292,6 @@ name = "ebpf-cfg"
 version = "0.12.0"
 dependencies = [
  "criterion",
- "ebpf-disasm",
  "ebpf-isa",
  "insta",
  "petgraph",

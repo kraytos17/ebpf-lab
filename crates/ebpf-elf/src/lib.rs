@@ -543,7 +543,6 @@ impl ElfProgram {
 
             let le = addr.to_le_bytes();
             self.bytes[first + 4..first + 8].copy_from_slice(&le[..4]);
-
             let high = first + ebpf_isa::RawInsn::SIZE;
             self.bytes[high + 4..high + 8].copy_from_slice(&le[4..]);
         }
@@ -551,6 +550,385 @@ impl ElfProgram {
     }
 
     /// Links subprogram calls (`BPF_PSEUDO_CALL`) into a flat image.
+    ///
+    /// Appends every captured `.text` section named by a call relocation
+    /// to `self.bytes` (capture order), then resolves each relocation in
+    /// `self.relocations`: target byte offset is
+    /// `section_base + (imm + 1) * 8 + addend`, then patched as the absolute
+    /// decoded target index. ELF `R_BPF_64_32`
+    /// uses REL addends in the instruction immediate. This absolute form
+    /// deliberately differs from the kernel-relative convention
+    /// (`target - caller - 1`):
+    /// the VM lowers to absolute targets, so relative math need not be
+    /// re-derived.
+    /// The caller records each linked call's decoded index in
+    /// `calls` in relocation order, which is
+    /// how the VM and verifier tell subprogram calls apart from helper
+    /// calls — the decoder drops the `src` pseudo bit, so the immediate
+    /// alone cannot discriminate.
+    ///
+    /// Relocation-free `src == 1` call slots are linked too: clang emits
+    /// direct relative calls inside `.text` (e.g. self-recursion) with no
+    /// relocation entry, using `target = caller + 1 + imm`. Their immediates
+    /// convert to absolute the same way.
+    ///
+    /// Symbols must name this program's own section or a captured `.text`
+    /// section (both are section-header names, whose values are zero by
+    /// construction, so the in-place immediate places the target).
+    /// Anything else is not a placeable call.
+    ///
+    /// # Errors
+    ///
+    /// - [`ElfError::RelocOutOfBounds`] when `offset` is misaligned or
+    ///   outside the section, a direct call lands outside the image, or a
+    ///   relocated target (or the patched immediate) does not fit.
+    /// - [`ElfError::UnsupportedReloc`] when the target is not a
+    ///   `JMP_CALL` slot, the raw code is not `R_BPF_64_32`, or the symbol
+    ///   names no linkable section.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ebpf_elf::ElfProgram;
+    ///
+    /// // Slot 0: `call -1` placeholder (pseudo-call source bit set);
+    /// // slot 1: `exit`. The `.text` section holds one `exit`.
+    /// let mut prog = ElfProgram {
+    ///     name: "xdp".into(),
+    ///     prog_type: ebpf_elf::ProgType::Xdp,
+    ///     bytes: vec![
+    ///         0x85, 0x10, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    ///         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ///     ],
+    ///     relocations: vec![ebpf_elf::Relocation {
+    ///         offset: 0,
+    ///         symbol: Some(".text".into()),
+    ///         kind: 0,
+    ///         r_type: Some(ebpf_elf::R_BPF_64_32),
+    ///         addend: 0,
+    ///     }],
+    ///     data_sections: Vec::new(),
+    ///     text_sections: vec![ebpf_elf::DataSection {
+    ///         name: ".text".into(),
+    ///         bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ///     }],
+    /// };
+    /// let mut calls = Vec::new();
+    /// prog.resolve_call_relocs(&mut calls).unwrap();
+    /// assert_eq!(calls, vec![0]);
+    /// // The callee lands at decoded index 2, patched absolute.
+    /// assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
+    /// assert_eq!(prog.bytes.len(), 24);
+    /// ```
+    #[allow(clippy::too_many_lines)]
+    pub fn resolve_call_relocs(&mut self, calls: &mut Vec<usize>) -> Result<(), ElfError> {
+        // Linking is a cold path. Stage bytes so any malformed relocation
+        // leaves the caller's object and out-param unchanged.
+        let original_bytes = self.bytes.clone();
+        let calls_len = calls.len();
+        let caller_len = self.bytes.len();
+        let result = (|| {
+            #[allow(clippy::cast_possible_truncation)]
+            const SLOT_SIZE: u64 = ebpf_isa::RawInsn::SIZE as u64;
+            // Relocation offsets address the original program section,
+            // before captured `.text` is appended.
+            for reloc in &self.relocations {
+                if reloc.offset % SLOT_SIZE != 0
+                    || usize::try_from(reloc.offset).ok().is_none_or(|offset| offset >= caller_len)
+                {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: caller_len,
+                    });
+                }
+            }
+            // If any subprogram call exists, append every `.text*` section
+            // in object order. Unrelocated calls inside `.text` use section-
+            // local relative slot offsets, so omitting an unreferenced
+            // section would shift later caller/target positions.
+            let has_calls = contains_subprogram_call(&self.bytes)
+                || self
+                    .text_sections
+                    .iter()
+                    .any(|section| contains_subprogram_call(&section.bytes))
+                || self.relocations.iter().any(|reloc| {
+                    usize::try_from(reloc.offset)
+                        .ok()
+                        .and_then(|offset| self.bytes.get(offset))
+                        .is_some_and(|opcode| *opcode == ebpf_isa::opcode::JMP_CALL)
+                });
+            let mut base_of: Vec<(String, usize)> = Vec::new();
+            if has_calls {
+                for section in &self.text_sections {
+                    base_of.push((section.name.clone(), self.bytes.len()));
+                    self.bytes.extend_from_slice(&section.bytes);
+                }
+            }
+
+            // Slot-aligned walk over the final image, producing owned tables
+            // (the chunk borrow ends here so later passes can patch):
+            // `slot_head` marks instruction starts (a wide `LD_IMM_DW`
+            // occupies two slots), `slot_pc` is the decoded index of each
+            // head, and `call_slots` carries each call as
+            // `(byte offset, slot index, decoded index, source nibble, immediate)`.
+            let (slot_head, slot_pc, call_slots) = {
+                let (chunks, _remainder) = self.bytes.as_chunks::<8>();
+                let mut slot_head = vec![false; chunks.len()];
+                let mut slot_pc = vec![0usize; chunks.len()];
+                let mut call_slots = Vec::new();
+                let mut wide_tail = false;
+                let mut decoded = 0usize;
+                for (slot, chunk) in chunks.iter().enumerate() {
+                    if wide_tail {
+                        wide_tail = false;
+                        continue;
+                    }
+
+                    slot_head[slot] = true;
+                    slot_pc[slot] = decoded;
+                    if chunk[0] == ebpf_isa::opcode::JMP_CALL {
+                        call_slots.push((
+                            slot * ebpf_isa::RawInsn::SIZE,
+                            slot,
+                            decoded,
+                            chunk[1] >> 4,
+                            i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                        ));
+                    }
+
+                    decoded += 1;
+                    wide_tail = chunk[0] == ebpf_isa::opcode::LD_IMM_DW;
+                }
+                (slot_head, slot_pc, call_slots)
+            };
+            for reloc in &self.relocations {
+                if reloc.offset % SLOT_SIZE != 0 {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                }
+                let Some(slot) = reloc.offset.checked_div(SLOT_SIZE) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Ok(slot) = usize::try_from(slot) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(first) = slot.checked_mul(ebpf_isa::RawInsn::SIZE) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                // A call occupies one slot; the target must be a head slot,
+                // never a wide-load trailing half.
+                if !slot_head.get(slot).is_some_and(|head| *head) {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: caller_len,
+                    });
+                }
+
+                let is_call =
+                    call_slots.iter().any(|slot_info| slot_info.0 == first && slot_info.3 == 1);
+                // Calls arrive as `R_BPF_64_32` in practice (the spike saw no
+                // other code on call slots); an unrecorded code falls back to
+                // target-shape discrimination like the other resolvers.
+                let is_call_shape = matches!(reloc.r_type, None | Some(R_BPF_64_32));
+                let Some(symbol) = reloc.symbol.as_ref() else {
+                    return Err(ElfError::UnsupportedReloc {
+                        offset: reloc.offset,
+                        r_type: reloc.r_type,
+                        symbol: None,
+                    });
+                };
+                if !is_call || !is_call_shape {
+                    return Err(ElfError::UnsupportedReloc {
+                        offset: reloc.offset,
+                        r_type: reloc.r_type,
+                        symbol: Some(symbol.clone()),
+                    });
+                }
+                let base = if symbol == &self.name {
+                    0
+                } else if let Some((_, base)) = base_of.iter().find(|(name, _)| name == symbol) {
+                    *base
+                } else {
+                    return Err(ElfError::UnsupportedReloc {
+                        offset: reloc.offset,
+                        r_type: reloc.r_type,
+                        symbol: Some(symbol.clone()),
+                    });
+                };
+                let Ok(base) = i64::try_from(base) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                // BPF call relocs use REL, so the in-place imm carries
+                // target-section-slot minus one (clang probe: .text symbol
+                // plus imm -1 targets section slot 0; imm 3 targets slot 4).
+                let raw_call_imm = call_slots
+                    .iter()
+                    .find(|slot_info| slot_info.0 == first)
+                    .map(|slot_info| slot_info.4);
+                let Some(raw_call_imm) = raw_call_imm else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Ok(slot_size) = i64::try_from(ebpf_isa::RawInsn::SIZE) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target_offset) = i64::from(raw_call_imm)
+                    .checked_add(1)
+                    .and_then(|slot| slot.checked_mul(slot_size))
+                else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target_byte) =
+                    base.checked_add(target_offset).and_then(|byte| byte.checked_add(reloc.addend))
+                else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                #[allow(clippy::manual_is_multiple_of)]
+                if target_byte % slot_size != 0 {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                }
+                let Ok(target_byte) = usize::try_from(target_byte) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target_slot) = target_byte.checked_div(ebpf_isa::RawInsn::SIZE) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target_pc) = slot_head
+                    .get(target_slot)
+                    .filter(|head| **head)
+                    .and_then(|_| slot_pc.get(target_slot).copied())
+                else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Ok(target) = i32::try_from(target_pc) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(patch) = self.bytes.get_mut(first + 4..first + 8) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                };
+
+                patch.copy_from_slice(&target.to_le_bytes());
+                let Some(caller) = slot_pc.get(slot).copied() else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: caller_len,
+                    });
+                };
+                calls.push(caller);
+            }
+
+            // Relocation-free `src == 1` calls (direct relative calls inside
+            // `.text`): `target = caller + 1 + imm`. Helper calls carry
+            // `src == 0` and are never touched here.
+            let covered: Vec<u64> = self.relocations.iter().map(|reloc| reloc.offset).collect();
+            for (byte_off, caller_slot, caller, src, raw) in call_slots {
+                if src != 1 {
+                    continue;
+                }
+                let Ok(byte_off_u64) = u64::try_from(byte_off) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: u64::MAX,
+                        len: self.bytes.len(),
+                    });
+                };
+                if covered.contains(&byte_off_u64) {
+                    continue;
+                }
+                let Ok(caller_slot_i64) = i64::try_from(caller_slot) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: byte_off_u64,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target_slot) = caller_slot_i64
+                    .checked_add(1)
+                    .and_then(|next| next.checked_add(i64::from(raw)))
+                    .and_then(|slot| usize::try_from(slot).ok())
+                else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: byte_off_u64,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(target) = slot_head
+                    .get(target_slot)
+                    .filter(|head| **head)
+                    .and_then(|_| slot_pc.get(target_slot).copied())
+                else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: byte_off_u64,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Ok(absolute) = i32::try_from(target) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: byte_off_u64,
+                        len: self.bytes.len(),
+                    });
+                };
+                let Some(patch) = self.bytes.get_mut(byte_off + 4..byte_off + 8) else {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: byte_off_u64,
+                        len: self.bytes.len(),
+                    });
+                };
+
+                patch.copy_from_slice(&absolute.to_le_bytes());
+                calls.push(caller);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.bytes = original_bytes;
+            calls.truncate(calls_len);
+        }
+        result
+    }
+
+    /// Resolves every relocation, dispatching map-fd, data, and call shapes.
     ///
     /// A relocation whose symbol names a captured data section takes the
     /// data path ([`ElfProgram::resolve_data_relocs`]); a relocation
@@ -663,6 +1041,7 @@ fn is_call_reloc(
     if !reloc.offset.is_multiple_of(SLOT_SIZE) {
         return false;
     }
+
     let named_in_tables = reloc
         .symbol
         .as_ref()
@@ -1364,11 +1743,36 @@ mod tests {
         assert_eq!(prog.relocations.len(), 1);
     }
 
-    /// A subprogram-call reloc (`R_BPF_64_32` against `.text`, not an
-    /// `ld_imm_dw`) matches neither table and stays unsupported: the
-    /// data arm's `R_BPF_64_32` tolerance must never silently link a
-    /// call (calls are a v1.0 slice; the spike found no data shape
-    /// emitting this code).
+    /// One `call -1` (pseudo-call source bit) plus `exit`, with a `.text`
+    /// callee holding one `exit` and a `.text` reloc at `offset`.
+    fn call_prog(offset: u64, symbol: Option<&str>, r_type: Option<u32>) -> ElfProgram {
+        ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x85, 0x10, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset,
+                symbol: symbol.map(str::to_string),
+                kind: 0,
+                r_type,
+                addend: 0,
+            }],
+            data_sections: Vec::new(),
+            text_sections: vec![DataSection {
+                name: ".text".into(),
+                bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            }],
+        }
+    }
+
+    /// A relocated call links through the three-way dispatcher: the
+    /// `.text` callee appends to the image, the caller patches absolute,
+    /// and the caller index lands in `calls`. The `R_BPF_64_32`
+    /// tolerance in the data arm never fires here — the dispatcher
+    /// routes by shape first.
     #[test]
     fn resolve_all_links_call_reloc() {
         let mut prog = ElfProgram {
@@ -1400,7 +1804,88 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            text_sections: vec![DataSection {
+                name: ".text".into(),
+                bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            }],
         };
+        let mut calls = Vec::new();
+        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls).unwrap();
+        assert_eq!(calls, vec![0]);
+        // The callee appends at decoded index 2, patched absolute
+        // (the `0x01` placeholder immediate is overwritten, not added to).
+        assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
+        assert_eq!(prog.bytes.len(), 24);
+        assert_eq!(prog.relocations.len(), 1);
+    }
+
+    /// Happy paths: relocated calls, direct relative calls, and decoded
+    /// (not slot) caller indices past a wide load.
+    #[test]
+    fn resolve_call_happy_paths() {
+        // Relocated: covered by the doctest; assert the same shape here
+        // through the unit helper for the matrix below to reuse.
+        let mut prog = call_prog(0, Some(".text"), Some(R_BPF_64_32));
+        let mut calls = Vec::new();
+        prog.resolve_call_relocs(&mut calls).unwrap();
+        assert_eq!(calls, vec![0]);
+        assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
+        assert_eq!(prog.bytes.len(), 24);
+
+        // Direct: no relocation, `src == 1` with a relative immediate —
+        // the shape clang emits inside `.text` (spike: rec.o slot 9).
+        let mut prog = ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x85, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            relocations: Vec::new(),
+            data_sections: Vec::new(),
+            text_sections: Vec::new(),
+        };
+        let mut calls = Vec::new();
+        prog.resolve_call_relocs(&mut calls).unwrap();
+        assert_eq!(calls, vec![0]);
+        assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
+
+        // Wide load before the call: caller and target count decoded
+        // instructions, not raw slots.
+        let mut prog = ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x18, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset: 16,
+                symbol: Some(".text".into()),
+                kind: 0,
+                r_type: Some(R_BPF_64_32),
+                addend: 0,
+            }],
+            data_sections: Vec::new(),
+            text_sections: vec![DataSection {
+                name: ".text".into(),
+                bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            }],
+        };
+        let mut calls = Vec::new();
+        prog.resolve_call_relocs(&mut calls).unwrap();
+        assert_eq!(calls, vec![1]);
+        assert_eq!(&prog.bytes[20..24], &[3, 0, 0, 0]);
+    }
+
+    /// Every rejection names its site: shape before symbol, bounds
+    /// before both (diagnostic-priority contract).
+    #[test]
+    fn resolve_call_error_matrix() {
+        // Non-call target (the trailing `exit`).
+        let mut prog = call_prog(8, Some(".text"), Some(R_BPF_64_32));
+        let mut calls = Vec::new();
         assert_eq!(
             prog.resolve_call_relocs(&mut calls).unwrap_err(),
             ElfError::UnsupportedReloc {

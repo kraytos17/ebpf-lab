@@ -492,6 +492,84 @@ fn verify_core(
     config: &VerifyConfig,
     collect_trace: bool,
 ) -> Result<VerifiedProgram, VerifyError> {
+    let mut entries = vec![0usize];
+    for &pc in &config.call_sites {
+        let Some(Insn::Call { func }) = insns.get(pc) else {
+            return Err(VerifyError::CrossSubprogramJump { pc });
+        };
+        let Ok(target) = usize::try_from(*func) else {
+            return Err(VerifyError::CrossSubprogramJump { pc });
+        };
+        if target >= insns.len() {
+            return Err(VerifyError::CrossSubprogramJump { pc });
+        }
+        entries.push(target);
+    }
+
+    entries.sort_unstable();
+    entries.dedup();
+    let entries_pc: Vec<_> = entries.iter().copied().map(ebpf_cfg::Pc).collect();
+    let linked_cfg = if config.call_sites.is_empty() {
+        cfg.clone()
+    } else {
+        ebpf_cfg::build_cfg_with_entries(insns, &entries_pc).map_err(|_| {
+            VerifyError::CrossSubprogramJump { pc: config.call_sites.first().copied().unwrap_or(0) }
+        })?
+    };
+
+    let owners = subprogram_owners(&linked_cfg, &entries);
+    verify_from(
+        insns,
+        &linked_cfg,
+        config,
+        collect_trace,
+        0,
+        None,
+        &mut Vec::new(),
+        &entries,
+        &owners,
+    )
+    .map(|(verified, _)| verified)
+}
+
+/// Assigns each CFG block to the first subprogram entry that reaches it.
+fn subprogram_owners(cfg: &Cfg, entries: &[usize]) -> Vec<usize> {
+    let mut owners = vec![usize::MAX; cfg.graph.node_count()];
+    for &entry_pc in entries {
+        let entry_block = cfg.block_at(ebpf_cfg::Pc(entry_pc));
+        let mut queue = VecDeque::from([entry_block]);
+        while let Some(node) = queue.pop_front() {
+            let block = node.index();
+            let start = cfg.graph[node].start.0;
+            if start != entry_pc && entries.binary_search(&start).is_ok() {
+                continue;
+            }
+            if owners[block] != usize::MAX {
+                continue;
+            }
+
+            owners[block] = entry_pc;
+            for edge in cfg.graph.edges(node) {
+                queue.push_back(edge.target());
+            }
+        }
+    }
+    owners
+}
+
+/// Verifies one subprogram entry and returns the join of its reachable exits.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn verify_from(
+    insns: &[Insn],
+    cfg: &Cfg,
+    config: &VerifyConfig,
+    collect_trace: bool,
+    entry_pc: usize,
+    initial: Option<VerifierState>,
+    active_entries: &mut Vec<usize>,
+    entries: &[usize],
+    owners: &[usize],
+) -> Result<(VerifiedProgram, Option<VerifierState>), VerifyError> {
     let helpers = HelperSignatureRegistry::built_in();
     // The trace's disassembly is derived here from the same `Insn` stream
     // being verified, so a caller can never feed it a mismatched string.
@@ -528,7 +606,6 @@ fn verify_core(
 
     entry_state.data_len = config.data_len;
     states[entry] = Some(entry_state);
-
     // First-visit register snapshots for iteration-bound inference (see
     // `bound.rs`): the registers on a loop header's first arrival are
     // pre-widening and entry-guard-refined by RPO-order construction —
@@ -549,18 +626,27 @@ fn verify_core(
     // strictly grows at least one register toward Top).
     let mut states_gen: Vec<u32> = vec![0; block_count];
     states_gen[entry] = 1;
-
     let mut processed_gen: Vec<u32> = vec![u32::MAX; block_count];
     let mut block_iterations: Vec<usize> = vec![0; block_count];
     let mut worklist = BlockWorklist::with_capacity(block_count);
-    // Use precomputed RPO from the CFG for the initial worklist seeding.
-    for &node in cfg.rpo() {
-        worklist.push(node);
+    // Precomputed CFG RPO is rooted at the main entry and excludes
+    // disconnected function sections. Compute this entry's postorder once,
+    // then reverse it and retain only blocks owned by this subprogram.
+    let mut dfs = petgraph::visit::DfsPostOrder::new(&cfg.graph, NodeIndex::new(entry));
+    let mut entry_rpo = Vec::new();
+    while let Some(node) = dfs.next(&cfg.graph) {
+        entry_rpo.push(node);
+    }
+
+    entry_rpo.reverse();
+    for node in entry_rpo {
+        if owners.get(node.index()).copied() == Some(entry_pc) {
+            worklist.push(node);
+        }
     }
 
     let mut trace: Vec<TraceEntry> =
         if collect_trace { Vec::with_capacity(insns.len()) } else { Vec::new() };
-
     let mut visited = vec![false; insns.len()];
     let mut total_pc: usize = 0;
     let mut exit_state: Option<VerifierState> = None;
@@ -574,7 +660,6 @@ fn verify_core(
         let bb = &cfg.graph[node];
         let block_start = bb.start.0;
         let block_end = bb.end.0;
-
         let Some(state) = states[block].clone() else { continue };
         let mut current = state;
         let last_jump = jump_info(&insns[block_end - 1]);
@@ -634,6 +719,10 @@ fn verify_core(
             continue; // exit block: no successors
         }
         for edge in cfg.graph.edges(node).take(n_succ - 1) {
+            if owners.get(edge.target().index()).copied() != Some(entry_pc) {
+                return Err(VerifyError::CrossSubprogramJump { pc: block_end - 1 });
+            }
+
             let mut out = current.clone();
             refine_edge(&mut out, *edge.weight(), last_jump, last_jump_reg);
             merge_successor(
@@ -650,6 +739,10 @@ fn verify_core(
             );
         }
         if let Some(edge) = cfg.graph.edges(node).nth(n_succ - 1) {
+            if owners.get(edge.target().index()).copied() != Some(entry_pc) {
+                return Err(VerifyError::CrossSubprogramJump { pc: block_end - 1 });
+            }
+
             let mut out = current;
             refine_edge(&mut out, *edge.weight(), last_jump, last_jump_reg);
             merge_successor(
@@ -671,8 +764,117 @@ fn verify_core(
     // loop needs a proven trip count fitting the configured budget (see
     // `bound.rs` and the module-level bounded-loop contract). Acyclic
     // programs skip this inside `enforce_loop_bounds`.
-    crate::bound::enforce_loop_bounds(cfg, insns, &snapshots, config.max_loop_steps)?;
-    Ok(VerifiedProgram { trace, total_pc })
+    crate::bound::ensure_calls_outside_loops(cfg, &config.call_sites, entry_pc, owners)?;
+    crate::bound::enforce_loop_bounds_for_entry(
+        cfg,
+        insns,
+        &snapshots,
+        config.max_loop_steps,
+        entry_pc,
+        owners,
+    )?;
+
+    active_entries.pop();
+    Ok((VerifiedProgram { trace, total_pc }, exit_state))
+}
+
+/// Verifies a call target with a fresh stack and joins its return state.
+#[allow(clippy::too_many_arguments)]
+fn verify_subprogram_call(
+    pc: usize,
+    insn: &Insn,
+    caller: &mut VerifierState,
+    insns: &[Insn],
+    cfg: &Cfg,
+    config: &VerifyConfig,
+    trace: &mut Vec<TraceEntry>,
+    total_pc: &mut usize,
+    collect_trace: bool,
+    active_entries: &mut Vec<usize>,
+    entries: &[usize],
+    owners: &[usize],
+) -> Result<(), VerifyError> {
+    let Insn::Call { func } = insn else {
+        return Err(VerifyError::CrossSubprogramJump { pc });
+    };
+    let Ok(target) = usize::try_from(*func) else {
+        return Err(VerifyError::CrossSubprogramJump { pc });
+    };
+    if active_entries.contains(&target) {
+        return Err(VerifyError::RecursiveCall { pc });
+    }
+    if target >= insns.len() || !entries.contains(&target) {
+        return Err(VerifyError::CrossSubprogramJump { pc });
+    }
+    for (reg, ty) in caller.regs.iter().enumerate().take(10).skip(1) {
+        if matches!(ty, RegType::StackPtr { .. }) {
+            return Err(VerifyError::TypeMismatch {
+                pc,
+                register: u8::try_from(reg).unwrap_or(u8::MAX),
+                expected: "pointer valid in the callee frame",
+                found: "caller-frame stack pointer",
+            });
+        }
+    }
+
+    let mut entry = VerifierState::initial_with_maps(caller.maps.to_vec());
+    entry.packet_len = caller.packet_len;
+    entry.data_len = caller.data_len;
+    for (reg, ty) in caller.regs.iter().enumerate().take(6).skip(1) {
+        entry.regs[reg] = ty.clone();
+    }
+    for reg in 6..=9 {
+        entry.regs[reg] = caller.regs[reg].clone();
+    }
+
+    entry.regs[0] = RegType::NotInit;
+    entry.regs[10] = RegType::StackPtr { offset: 0 };
+    let (callee_result, exit) = verify_from(
+        insns,
+        cfg,
+        config,
+        collect_trace,
+        target,
+        Some(entry),
+        active_entries,
+        entries,
+        owners,
+    )?;
+    if collect_trace {
+        trace.extend(callee_result.trace);
+    }
+
+    *total_pc = (*total_pc).saturating_add(callee_result.total_pc);
+    let Some(exit) = exit else {
+        return Err(VerifyError::UninitRegister { pc, reg: 0 });
+    };
+
+    // Caller-saved registers become unspecified. Callee-saved r6-r9 retain
+    // the caller values; r10 always names the caller's frame after return.
+    for reg in 6..=9 {
+        if exit.regs[reg] != caller.regs[reg] {
+            return Err(VerifyError::CalleeSavedRegisterModified {
+                pc,
+                reg: u8::try_from(reg).unwrap_or(u8::MAX),
+            });
+        }
+    }
+    if matches!(exit.regs[0], RegType::StackPtr { .. }) {
+        return Err(VerifyError::TypeMismatch {
+            pc,
+            register: 0,
+            expected: "pointer valid in the caller frame",
+            found: "callee-frame stack pointer",
+        });
+    }
+
+    caller.regs[0] = exit.regs[0].clone();
+    for ty in caller.regs.iter_mut().take(6).skip(1) {
+        *ty = RegType::NotInit;
+    }
+
+    caller.regs[10] = RegType::StackPtr { offset: 0 };
+    Ok(())
 }
 
 /// Refine the propagated state `out` for one successor edge.

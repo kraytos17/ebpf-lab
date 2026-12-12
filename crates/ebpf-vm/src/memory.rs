@@ -341,6 +341,7 @@ impl StackMemory {
         if align_checks {
             check_alignment(addr, size)?;
         }
+
         // Little-endian low bytes; slicing `to_le_bytes` truncates without
         // any lossy `as` cast.
         let le = value.to_le_bytes();
@@ -350,6 +351,7 @@ impl StackMemory {
             MemSize::W => self.bytes[i..i + 4].copy_from_slice(&le[..4]),
             MemSize::Dw => self.bytes[i..i + 8].copy_from_slice(&le[..]),
         }
+
         self.mark_init(i, usize::from(size.bytes()));
         Ok(())
     }
@@ -659,7 +661,6 @@ impl MemoryView {
             .and_then(|o| usize::try_from(o).ok())
             .filter(|&o| o.checked_add(width).is_some_and(|end| end <= XDP_MD_LEN))
             .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
-
         if self.align_checks {
             check_alignment(addr, size)?;
         }
