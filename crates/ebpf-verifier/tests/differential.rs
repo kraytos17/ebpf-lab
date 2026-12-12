@@ -130,6 +130,26 @@ fn xdp_fixtures_verify_and_run_memory_clean() {
 }
 
 #[test]
+fn linked_subprogram_fixture_verifies_and_runs_clean() {
+    use ebpf_isa::insn::{AluOp, Insn, Operand, Reg, Width};
+
+    let insns = vec![
+        Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(7) },
+        Insn::Call { func: 3 },
+        Insn::Exit,
+        Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(83) },
+        Insn::Exit,
+    ];
+    let call_sites = vec![1];
+    let cfg = ebpf_cfg::build_cfg(&insns).expect("CFG builds");
+    let config = ebpf_verifier::VerifyConfig::default().with_call_sites(call_sites.clone());
+    ebpf_verifier::verify_with_config(&insns, &cfg, &config).expect("linked program verifies");
+    let mut vm = Vm::new(insns);
+    vm.install_subprogram_calls(&call_sites);
+    assert_eq!(vm.run(10_000), Ok(83));
+}
+
+#[test]
 fn data_fixtures_verify_and_run_memory_clean() {
     // The oracle holds under staged data when the verifier and the VM
     // share the staged length (the CLI pairs them exactly this way):

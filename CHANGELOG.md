@@ -5,6 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `ebpf-elf`: link `R_BPF_64_32` pseudo-call relocations against captured
+  `.text*` sections and convert direct relative calls to absolute decoded
+  targets before decode; `resolve_all_relocs` reports call sites alongside
+  the restored relocation list.
+- `ebpf-vm`: execute linked subprogram calls with return PCs and private
+  512-byte stack frames; `CallDepthExceeded` reports the eight-call limit.
+- `ebpf-verifier`: verify linked subprogram entries with fresh stack state,
+  return-value propagation, callee-saved register checks, recursion and
+  cross-boundary jump diagnostics; reject cross-frame stack pointers and
+  conservatively reject calls inside loops.
+- CLI: thread linked call sites through `verify`, `run`, and `xdp`; refuse
+  `optimize` on subprogram programs before SSA construction.
+- Fixtures: add clang-built `subprog_call.o` and `subprog_recursive.o` with
+  link, verify/run, recursion, and CLI optimization-refusal pins.
+
+### Changed
+
+- Workspace: raise the Rust toolchain pin and minimum supported Rust version
+  from 1.99 to 1.100.1 across local config, CI and README; update SSA folding
+  and verifier register walks for Rust 1.100.1 Clippy.
+- Workspace: remove unused package metadata and the cfg crate's disassembler
+  dependency; describe the DOT gutter without a doc-only crate reference.
+
 ### Fixed
 
 - Dependencies: bump `serde_json` to 1.0.157 for RUSTSEC-2026-0649,
@@ -48,10 +73,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `R_BPF_64_64` reloc for `.data`), with `verify` (packet context),
   `xdp` exit 33, `inspect` section listing, and an `optimize` pin
   proving data addresses link with no `--maps` table.
-- `ebpf-elf`: subprogram-call relocs (`R_BPF_64_32` against `.text`,
-  the only shape clang emits with that code — data references are
-  always `R_BPF_64_64`) reject as `UnsupportedReloc` through
-  `resolve_all_relocs`, pinned (calls stay a v1.0 slice).
 
 ### Changed
 
@@ -708,7 +729,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Workspace scaffold (`ebpf-isa`, `ebpf-elf`, `ebpf-disasm`, `ebpf-lab-cli`)
   with shared `[workspace.lints]` (clippy pedantic/nursery, `unsafe_code
-  = "forbid"`), `rust-toolchain.toml` pinning 1.99, `rustfmt.toml`.
+  = "forbid"`), `rust-toolchain.toml`, `rustfmt.toml`.
 - `ebpf-isa`: `RawInsn`, `Reg`, `Insn` enum, `decode_program` (incl. 16-byte
   `ld_imm_dw`, `call`/`exit`, ALU/JMP/LDX/ST/STX).
 - `ebpf-elf`: `ProgType::from_section_name`, `load_object` via `object`

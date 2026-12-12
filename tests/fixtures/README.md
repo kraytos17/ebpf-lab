@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus four clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus six clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The forty programs
+## The forty-two programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -55,14 +55,51 @@ the raw decoder).
 | `reloc_btf.o` | 12 slots (11 insns) | Same probe rebuilt with `-g`: identical program + reloc, plus `.BTF` (401 B) and `.BTF.ext` (112 B) | 1 (empty-map miss → drop) | BTF presence (v0.11): `inspect` prints the BTF block; `verify`/`run` ignore debug sections. Generated with `clang -target bpf -O2 -g -c prog.c -o reloc_btf.o` (clang 23.1.1, probe source below); fuzz corpus excludes it |
 | `rodata_lookup.o` | 5 slots (4 insns) | Clang `-O0` const-table probe: `table[2]` via one `R_BPF_64_64` reloc for `.rodata` (section symbol) | 30 (`xdp` run; default `verify` rejects the uninitialized context spill) | Static-data linking (v0.12): `inspect` lists the reloc + data section, `verify` threads the staged length, `xdp` exits 30. Generated with `clang -target bpf -O0 -c fix.c -o rodata_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
 | `data_lookup.o` | 5 slots (4 insns) | Clang `-O0` mutable-table probe: `dtable[2]` via one `R_BPF_64_64` reloc for `.data` (section symbol, `WA` flags — staged read-only like `.rodata`) | 33 (`xdp` run; default `verify` rejects the uninitialized context spill) | Writable-ELF read-only staging: `inspect` lists the `.data` section, `verify --packet-len` accepts, `optimize` links with no `--maps`. Generated with `clang -target bpf -O0 -c data_lookup.c -o data_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
+| `subprog_call.o` | 9 slots (5insns) | Clang `-O2` XDP entry calls one `noinline` helper twice; two `R_BPF_64_32` relocs at byte offsets 8 and 24 target `.text` | 83 | Subprogram linking, private frames and return-to-caller; generated with clang 23.1.5 from `subprog_call.c` below |
+| `subprog_recursive.o` | 19 slots (4insns) | Clang `-O0` recursive helper; entry reloc targets `.text`, recursive `.text` call is direct relative with no reloc | rejects with `RecursiveCall` under `--packet-len 64` | Direct-call linking plus verifier recursion detection; generated with clang 23.1.5 from `subprog_recursive.c` below |
 
 ## Probe sources
 
-The `.o` fixtures reproduce from these probes with clang 23.1.1.
+The existing `.o` fixtures reproduce from these probes with clang 23.1.1;
+the two subprogram-call fixtures were built with clang 23.1.5.
 Rebuilding was verified identical against the committed objects:
 program bytes, section headers and contents, relocation entries, and
 symbol names/sizes all match. `reloc_btf.o` is `prog.c` rebuilt with
 `-g` (identical program and reloc, plus debug sections).
+
+`subprog_call.c` → `subprog_call.o` (`-O2`; a twice-called non-inlined helper; `-O2` leaves the nonconstant second result dynamic):
+
+```c
+typedef unsigned int __u32;
+
+static __attribute__((noinline)) int helper(int x) {
+    return x * 2 + 1;
+}
+
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    int a = helper(20);
+    int b = helper(a);
+    return b;
+}
+```
+
+`subprog_recursive.c` → `subprog_recursive.o` (`-O0`; clang emits the entry call relocation and an unrelocated direct relative recursive call):
+
+```c
+static __attribute__((noinline)) int down(int n) {
+    if (n <= 0)
+        return 0;
+    return down(n - 1) + 1;
+}
+
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    return down(5);
+}
+```
 
 `prog.c` → `reloc_map_lookup.o` (`-O2`; null-guarded lookup, exit 1
 on an empty-map miss):

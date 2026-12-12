@@ -11,7 +11,6 @@ documentation = "https://docs.rs/ebpf-cfg"
 
 [dependencies]
 ebpf-isa.workspace = true
-ebpf-disasm.workspace = true
 petgraph.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -4,15 +4,15 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.99-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-358-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-40-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-375-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-42-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
 Implements the **decode → disassemble → CFG → VM → verify → optimize** pipeline:
 a memory model (uninitialized-stack detection, alignment enforcement, packet,
 map, and read-only data regions), an XDP packet simulator (`xdp` subcommand,
-`xdp_md` staging, `PacketPtr` bound checks), and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus four
+`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus six
 clang-built objects, three libFuzzer harnesses, property-based tests, and golden/snapshot coverage.
 
 ## Quickstart
@@ -71,7 +71,7 @@ Input is `.bin` (flat bytecode) or `.o` (ELF); the CLI auto-detects.
 | Crate | Purpose | Key types |
 |-------|---------|-----------|
 | [`ebpf-isa`](crates/ebpf-isa) | Instruction encoding/decoding | `RawInsn`, `Insn`, `Reg`, `MemSize`, `Width`, `encode_program`, `AluOp::apply` |
-| [`ebpf-elf`](crates/ebpf-elf) | ELF `.o` parsing, section extraction, reloc linking, BTF presence | `ElfProgram`, `ProgType`, `SectionKind`, `BtfSection`, `DataSection`, `resolve_map_relocs`, `resolve_data_relocs`, `resolve_all_relocs` |
+| [`ebpf-elf`](crates/ebpf-elf) | ELF `.o` parsing, section extraction, reloc linking, BTF presence | `ElfProgram`, `ProgType`, `SectionKind`, `BtfSection`, `DataSection`, `resolve_map_relocs`, `resolve_data_relocs`, `resolve_call_relocs`, `resolve_all_relocs` |
 | [`ebpf-disasm`](crates/ebpf-disasm) | Bytecode → human-readable text | `disassemble`, `Display for Insn` |
 | [`ebpf-cfg`](crates/ebpf-cfg) | Control-flow graph construction | `BasicBlock`, `Cfg`, `Pc`, `Slot`, `to_dot` |
 | [`ebpf-vm`](crates/ebpf-vm) | Interpreter + memory + map/XDP/rodata simulator | `Vm`, `ExecInsn`, `MemoryView`, `MemError`, `MapStore`, `MapDesc`, `XdpAction`, `run_xdp`, `RODATA_BASE` |
@@ -85,7 +85,7 @@ The interpreter's `MemoryView` routes every load/store through a single chokepoi
 
 | Feature | Error variant | Behavior |
 |---------|---------------|----------|
-| Stack OOB | `StackOverflow` | `[STACK_BASE - 512, STACK_BASE)` range |
+| Stack OOB | `StackOverflow` | 512-byte private frame at each call depth, each with its own initialization bitmap; maximum nested calls: 8 |
 | Unwritten stack byte | `UninitializedRead` | `[u64; 8]` bitset, one bit per byte |
 | Misaligned access | `Misaligned` | Natural alignment enforced, toggleable |
 | Packet with no buffer | `NoPacket` | Read-only region at `PACKET_BASE` |
@@ -102,7 +102,7 @@ range fault — matching the kernel verifier's diagnostic priority.
 
 ## Test fixtures
 
-36 hand-assembled `.bin` programs + 4 clang-built `.o` + 3 raw `.pkt` packets exercising the
+36 hand-assembled `.bin` programs + 6 clang-built `.o` + 3 raw `.pkt` packets exercising the
 happy path *and* canonical rejections. See
 [`tests/fixtures/README.md`](tests/fixtures/README.md) for the full table
 (bytes, assembly, exit code, what each exercises).
@@ -169,7 +169,7 @@ just fuzz-smoke      # 3×60s fuzzer runs (needs nightly + cargo-fuzz)
 | `bench` (path-filtered) | full criterion compare: advisory comment on PRs, two-consecutive-breach gate on `main` |
 | `doc` | `RUSTDOCFLAGS="-D warnings"` |
 | `deny` | advisories, licenses, bans, sources |
-| `msrv-minimal` | `minimal-versions` resolve + check on 1.99 |
+| `msrv-minimal` | `minimal-versions` resolve + check on 1.100.1 |
 | `fuzz build` | nightly ASan build on isa/cfg/disasm/verifier/ssa changes |
 | `fuzz run` | 300s timed runs, all three targets (weekly / manual) |
 
@@ -257,13 +257,13 @@ for the SSA pipeline end to end.
 - [x] **v0.10** — Packet/XDP simulator (Part A: `xdp` subcommand, `xdp_md` staging, `PacketPtr` verifier, 5 fixtures + 3 packets), SSA construction + optimization passes (Part B: `ebpf-ssa` crate, `optimize` subcommand, run-equivalence oracle, 4 fixtures), SSA pipeline −34% instructions (liveness bundle, DCE early-out, `ConstTable`, `BlockMeta`)
 - [x] **v0.11** — Real `.o` linking (map-fd reloc resolution, `MapDesc.name`, `inspect` reloc + BTF blocks, 2 clang-built objects) + bounded-loop contract (termination-budget pins, accepted-but-over-budget gap fixtures) + SSA miscompile fixes
 - [x] **v0.12** — Iteration-bound enforcement (proven trip counts, step-budget fit, `UnboundedLoop`/`LoopBudgetExceeded`) + data-section relocs (`.rodata`/`.data` capture, read-only data region, `DataPtr`, 2 clang-built objects) + stride-provenance fix
-- **v1.0** — Real-world compatibility (BTF, relocs, bounded loops)
+- [ ] **v1.0** — Real-world compatibility (BTF, relocs, bounded loops, subprogram calls)
 
 ## Contributing
 
 1. `git clone` → `cargo build --workspace`
 2. Add fixtures to `tests/fixtures/` (see [the guide](tests/fixtures/README.md))
-3. Run `just verify` — all 358 tests + clippy + doc must be green
+3. Run `just verify` — all 375 tests + clippy + doc must be green
 4. Run `cargo insta review` after disassembler/CFG changes to accept new snapshots
 5. Run `just fuzz-smoke` before touching the decoder or verifier
 

@@ -93,6 +93,29 @@ pub enum VerifyError {
         offset: i32,
     },
 
+    /// A subprogram calls itself, directly or through another active entry.
+    #[error("recursive subprogram call at pc {pc}")]
+    RecursiveCall {
+        /// PC of the recursive call.
+        pc: usize,
+    },
+
+    /// A subprogram changes a callee-saved register without restoring it.
+    #[error("subprogram at pc {pc} modifies callee-saved r{reg}")]
+    CalleeSavedRegisterModified {
+        /// PC of the call site.
+        pc: usize,
+        /// Callee-saved register index (6–9).
+        reg: u8,
+    },
+
+    /// A control-flow edge crosses a subprogram boundary.
+    #[error("cross-subprogram jump at pc {pc}")]
+    CrossSubprogramJump {
+        /// PC whose outgoing edge enters another subprogram.
+        pc: usize,
+    },
+
     /// Helper function called (not in the built-in registry).
     #[error("unknown helper function {func} at pc {pc}")]
     UnknownHelper {

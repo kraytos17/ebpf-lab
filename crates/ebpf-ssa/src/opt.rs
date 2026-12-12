@@ -130,8 +130,8 @@ fn constant_fold(prog: &mut SsaProgram, consts: &mut ConstTable) -> bool {
         if !bb.live {
             continue;
         }
-        for idx in bb.start..bb.end {
-            let folded = match &prog.insns[idx] {
+        for insn in prog.insns.iter_mut().take(bb.end).skip(bb.start) {
+            let folded = match insn {
                 SsaInsn::BinOp { dst, width, op, lhs, rhs } => {
                     let value = match op {
                         // `Mov` ignores its lhs like the VM does, but the
@@ -167,7 +167,7 @@ fn constant_fold(prog: &mut SsaProgram, consts: &mut ConstTable) -> bool {
                 _ => None,
             };
             if let Some((dst, value)) = folded {
-                prog.insns[idx] = SsaInsn::Const { dst, value };
+                *insn = SsaInsn::Const { dst, value };
                 // Keep the table in sync: the id already existed, so this
                 // only flips `None` to `Some` (see `ConstTable`).
                 consts.record(dst, value);

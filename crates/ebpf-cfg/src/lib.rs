@@ -322,7 +322,8 @@ fn collect_leaders(insns: &[Insn], targets: &[Option<Pc>]) -> Vec<Pc> {
         if let Some(t) = target {
             leaders.push(*t);
         }
-        if matches!(insn, Insn::Jump { .. } | Insn::Exit) && i + 1 < insns.len() {
+        if matches!(insn, Insn::Jump { .. } | Insn::Call { .. } | Insn::Exit) && i + 1 < insns.len()
+        {
             leaders.push(Pc(i + 1));
         }
     }
@@ -383,6 +384,19 @@ pub fn find_leaders(insns: &[Insn]) -> Result<Vec<Pc>, CfgError> {
 /// ```
 #[tracing::instrument(skip(insns), fields(len = insns.len()))]
 pub fn build_cfg(insns: &[Insn]) -> Result<Cfg, CfgError> {
+    build_cfg_with_entries(insns, &[])
+}
+
+/// Builds a CFG with extra block entries, such as linked subprogram targets.
+///
+/// Every `entry` is a decoded instruction index and becomes a leader in
+/// addition to ordinary jump targets and fallthrough points.
+///
+/// # Errors
+///
+/// Returns [`CfgError::EmptyProgram`] for empty input, or a target error for
+/// an out-of-bounds or mid-wide jump.
+pub fn build_cfg_with_entries(insns: &[Insn], entries: &[Pc]) -> Result<Cfg, CfgError> {
     if insns.is_empty() {
         return Err(CfgError::EmptyProgram);
     }
@@ -469,8 +483,8 @@ pub fn has_back_edge(cfg: &Cfg) -> bool {
 
 /// Appends one block's disassembly to a DOT label.
 ///
-/// The gutter restarts at slot 0 for every block, matching the numbering
-/// [`disassemble`](ebpf_disasm) uses for an isolated slice; lines are
+/// The gutter restarts at slot 0 for every block, matching the standalone
+/// disassembler's numbering for an isolated slice; lines are
 /// streamed to avoid an intermediate per-block `String`.
 fn write_block_body(s: &mut String, insns: &[Insn]) {
     use std::fmt::Write as _;
@@ -581,6 +595,20 @@ mod tests {
         let kinds: Vec<EdgeKind> = cfg.graph.edges(cfg.entry).map(|e| *e.weight()).collect();
         assert!(kinds.contains(&EdgeKind::BranchTrue));
         assert!(kinds.contains(&EdgeKind::BranchFalse));
+    }
+
+    /// A call terminates its block and falls through to the caller continuation.
+    #[test]
+    fn call_splits_with_fallthrough() {
+        let bytes = [0x85u8, 0x10, 0, 0, 1, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
+        let cfg = build_cfg(&decode(&bytes)).unwrap();
+        assert_eq!(cfg.graph.node_count(), 2);
+        assert_eq!(cfg.graph.edge_count(), 1);
+        assert_eq!(cfg.graph[cfg.entry].len(), 1);
+        assert_eq!(
+            cfg.graph.edges(cfg.entry).next().map(|edge| *edge.weight()),
+            Some(EdgeKind::Fallthrough)
+        );
     }
 
     /// A backward jump makes the graph cyclic.

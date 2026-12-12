@@ -702,7 +702,7 @@ impl fmt::Display for Insn {
                 JumpOp::Always => write!(f, "ja +{offset}"),
                 _ => write!(f, "{op} {dst}, {src}, +{offset}"),
             },
-            Self::Call { func } => write!(f, "call {func}"),
+            Self::Call { func, .. } => write!(f, "call {func}"),
             Self::Exit => write!(f, "exit"),
             Self::Unknown { raw } => write!(f, "unknown 0x{:02x}", raw.opcode),
         }

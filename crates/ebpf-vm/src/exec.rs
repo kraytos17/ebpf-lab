@@ -123,6 +123,11 @@ pub enum ExecInsn {
         /// Helper function id.
         func: u32,
     },
+    /// Linked subprogram call with an absolute decoded target.
+    SubCall {
+        /// Target decoded instruction index.
+        target: u32,
+    },
     /// Program exit.
     Exit,
     /// Statically-invalid instruction; fires its error when stepped.
@@ -136,8 +141,33 @@ pub enum ExecInsn {
 /// as the old runtime checks did.
 #[must_use]
 pub fn load(insns: &[Insn]) -> Vec<ExecInsn> {
+    load_with_subprogram_calls(insns, &[])
+}
+
+/// Lowers linked subprogram call sites to absolute-target execution ops.
+#[must_use]
+pub fn load_with_subprogram_calls(insns: &[Insn], call_sites: &[usize]) -> Vec<ExecInsn> {
     let (slots, rev) = slot_table(insns);
-    insns.iter().enumerate().map(|(i, insn)| lower_one(i, insn, &slots, &rev)).collect()
+    insns
+        .iter()
+        .enumerate()
+        .map(|(i, insn)| {
+            if call_sites.contains(&i) {
+                let Insn::Call { func } = insn else {
+                    return ExecInsn::Trap(TrapKind::Illegal);
+                };
+                let Ok(target_index) = usize::try_from(*func) else {
+                    return ExecInsn::Trap(TrapKind::OobJump { target: i64::from(*func) });
+                };
+                if target_index >= insns.len() {
+                    return ExecInsn::Trap(TrapKind::OobJump { target: i64::from(*func) });
+                }
+                ExecInsn::SubCall { target: *func }
+            } else {
+                lower_one(i, insn, &slots, &rev)
+            }
+        })
+        .collect()
 }
 
 fn lower_one(i: usize, insn: &Insn, slots: &[u32], rev: &[usize]) -> ExecInsn {

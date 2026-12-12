@@ -52,6 +52,7 @@ fn prepared(
         packet_len,
         data_len: None,
         max_loop_steps: None,
+        call_sites: Vec::new(),
     };
     (cfg, config)
 }

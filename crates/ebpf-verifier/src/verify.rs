@@ -65,6 +65,9 @@ pub struct VerifyConfig {
     /// The CLI passes its run budget here so acceptance implies termination
     /// inside it; see the module-level bounded-loop contract.
     pub max_loop_steps: Option<u64>,
+    /// Decoded instruction indices of linked subprogram call sites.
+    /// Empty keeps every `Insn::Call` on the helper path.
+    pub call_sites: Vec<usize>,
 }
 
 impl Default for VerifyConfig {
@@ -75,11 +78,19 @@ impl Default for VerifyConfig {
             packet_len: None,
             data_len: None,
             max_loop_steps: None,
+            call_sites: Vec::new(),
         }
     }
 }
 
 impl VerifyConfig {
+    /// Config with linked subprogram call sites installed.
+    #[must_use]
+    pub fn with_call_sites(mut self, call_sites: Vec<usize>) -> Self {
+        self.call_sites = call_sites;
+        self
+    }
+
     /// Config with default widening settings and `maps` installed.
     #[must_use]
     pub const fn with_maps(maps: Vec<MapDesc>) -> Self {
@@ -89,6 +100,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             max_loop_steps: None,
+            call_sites: Vec::new(),
         }
     }
 
@@ -101,6 +113,7 @@ impl VerifyConfig {
             packet_len: Some(packet_len),
             data_len: None,
             max_loop_steps: None,
+            call_sites: Vec::new(),
         }
     }
 
@@ -113,6 +126,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: Some(data_len),
             max_loop_steps: None,
+            call_sites: Vec::new(),
         }
     }
 
@@ -125,6 +139,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             max_loop_steps: Some(max_loop_steps),
+            call_sites: Vec::new(),
         }
     }
 }
@@ -490,17 +505,26 @@ fn verify_core(
     // instruction count): only block starts ever carry states. `visited`
     // below stays per-PC — it counts instructions, not blocks.
     let block_count = cfg.graph.node_count();
-    let entry = cfg.entry.index();
+    let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc)).index();
+    active_entries.push(entry_pc);
     let mut states: Vec<Option<VerifierState>> = vec![None; block_count];
     // XDP entry (`r1 = xdp_md`) exactly when a packet length is configured;
     // otherwise the legacy entry (`r1` uninitialized) so non-packet
     // programs verify exactly as before. Staged data length rides along
     // in both modes (data loads only need the length, not an entry type).
-    let mut entry_state = if config.packet_len.is_some() {
-        VerifierState::initial_xdp(config.packet_len, map_table)
-    } else {
-        VerifierState::initial_with_maps(map_table)
-    };
+    let mut entry_state = initial.unwrap_or_else(|| {
+        if entry_pc == 0 {
+            if config.packet_len.is_some() {
+                VerifierState::initial_xdp(config.packet_len, map_table)
+            } else {
+                VerifierState::initial_with_maps(map_table)
+            }
+        } else {
+            let mut state = VerifierState::initial_with_maps(map_table);
+            state.packet_len = config.packet_len;
+            state
+        }
+    });
 
     entry_state.data_len = config.data_len;
     states[entry] = Some(entry_state);
@@ -539,6 +563,7 @@ fn verify_core(
 
     let mut visited = vec![false; insns.len()];
     let mut total_pc: usize = 0;
+    let mut exit_state: Option<VerifierState> = None;
     while let Some(node) = worklist.pop() {
         let block = node.index();
         if processed_gen[block] == states_gen[block] {
@@ -556,7 +581,24 @@ fn verify_core(
         let last_jump_reg = jump_info_reg(&insns[block_end - 1]);
         for (i, insn) in insns[block_start..block_end].iter().enumerate() {
             let pc = block_start + i;
-            check_and_transfer(pc, insn, &mut current, helpers)?;
+            if matches!(insn, Insn::Call { .. }) && config.call_sites.contains(&pc) {
+                verify_subprogram_call(
+                    pc,
+                    insn,
+                    &mut current,
+                    insns,
+                    cfg,
+                    config,
+                    &mut trace,
+                    &mut total_pc,
+                    collect_trace,
+                    active_entries,
+                    entries,
+                    owners,
+                )?;
+            } else {
+                check_and_transfer(pc, insn, &mut current, helpers)?;
+            }
             if !visited[pc] {
                 visited[pc] = true;
                 total_pc += 1;
@@ -581,6 +623,14 @@ fn verify_core(
         // per-visit allocation.
         let n_succ = cfg.graph.edges(node).count();
         if n_succ == 0 {
+            if matches!(insns.get(block_end.saturating_sub(1)), Some(Insn::Exit)) {
+                match &mut exit_state {
+                    Some(exit) => {
+                        let _ = exit.join_assign(&current);
+                    }
+                    None => exit_state = Some(current),
+                }
+            }
             continue; // exit block: no successors
         }
         for edge in cfg.graph.edges(node).take(n_succ - 1) {
@@ -1499,7 +1549,7 @@ fn describe_action(insn: &Insn) -> String {
         Insn::Jump { op, dst, src, offset, .. } => {
             format!("{} {dst}, {src}, +{offset}", op.mnemonic())
         }
-        Insn::Call { func } => format!("call {func}"),
+        Insn::Call { func, .. } => format!("call {func}"),
         Insn::Exit => "exit".to_string(),
         Insn::Unknown { .. } => "unknown".to_string(),
     }
@@ -1533,7 +1583,7 @@ impl RegType {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use ebpf_isa::insn::{JumpOp, Reg};
+    use ebpf_isa::insn::{AluOp, JumpOp, Reg};
 
     use super::{refine_packet_edge, refine_reg, swap_op};
     use crate::VerifyError;
@@ -1561,6 +1611,133 @@ mod tests {
         out.regs[3] = src_ty.clone();
         refine_packet_edge(&mut out, op, Reg(2), Reg(3), taken);
         (out.regs[2].clone(), out.regs[3].clone())
+    }
+
+    /// An acyclic linked subprogram verifies its entry and caller paths.
+    #[test]
+    fn linked_subprogram_verifies_separately() {
+        use ebpf_isa::insn::{Insn, Operand, Width};
+
+        let insns = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(7) },
+            Insn::Call { func: 4 },
+            Insn::Exit,
+            Insn::Exit,
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(9) },
+            Insn::Exit,
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![1]);
+        assert!(super::verify_with_config(&insns, &cfg, &config).is_ok());
+    }
+
+    /// A jump from the main entry into a separate subprogram block rejects.
+    #[test]
+    fn cross_subprogram_jump_rejects() {
+        use ebpf_isa::insn::{Insn, Operand, Width};
+
+        let insns = vec![
+            Insn::Jump {
+                width: Width::B64,
+                op: JumpOp::Always,
+                dst: Reg(0),
+                src: Operand::Imm(0),
+                offset: 2,
+            },
+            Insn::Call { func: 3 },
+            Insn::Exit,
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(1) },
+            Insn::Exit,
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![1]);
+        assert_eq!(
+            super::verify_with_config(&insns, &cfg, &config).unwrap_err(),
+            VerifyError::CrossSubprogramJump { pc: 0 }
+        );
+    }
+
+    /// A caller-frame stack pointer cannot be passed to a private callee stack.
+    #[test]
+    fn linked_subprogram_rejects_caller_stack_pointer_argument() {
+        use ebpf_isa::insn::{Insn, Operand, Width};
+
+        let insns = vec![
+            Insn::Alu {
+                width: Width::B64,
+                op: AluOp::Mov,
+                dst: Reg(1),
+                src: Operand::Reg(Reg(10)),
+            },
+            Insn::Call { func: 4 },
+            Insn::Exit,
+            Insn::Exit,
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            Insn::Exit,
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![1]);
+        assert!(matches!(
+            super::verify_with_config(&insns, &cfg, &config),
+            Err(VerifyError::TypeMismatch { register: 1, .. })
+        ));
+    }
+
+    /// A callee must initialize r0 on every return path.
+    #[test]
+    fn linked_subprogram_uninitialized_return_rejects() {
+        use ebpf_isa::insn::Insn;
+
+        let insns = vec![Insn::Call { func: 3 }, Insn::Exit, Insn::Exit, Insn::Exit];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![0]);
+        assert_eq!(
+            super::verify_with_config(&insns, &cfg, &config).unwrap_err(),
+            VerifyError::UninitRegister { pc: 3, reg: 0 }
+        );
+    }
+
+    /// A linked call back to an active subprogram entry rejects recursion.
+    #[test]
+    fn linked_subprogram_recursion_rejects() {
+        use ebpf_isa::insn::{Insn, Operand, Width};
+
+        let insns = vec![Insn::Call { func: 2 }, Insn::Exit, Insn::Call { func: 2 }, Insn::Exit];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![0, 2]);
+        assert_eq!(
+            super::verify_with_config(&insns, &cfg, &config).unwrap_err(),
+            VerifyError::RecursiveCall { pc: 2 }
+        );
+        let _ = (Operand::Imm(0), Width::B64);
+    }
+
+    /// A call in a natural-loop body rejects until callee costs compose.
+    #[test]
+    fn loop_containing_subprogram_call_rejects() {
+        use ebpf_isa::insn::{Insn, Operand, Width};
+
+        let insns = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(1), src: Operand::Imm(0) },
+            Insn::Call { func: 5 },
+            Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(1), src: Operand::Imm(1) },
+            Insn::Jump {
+                width: Width::B64,
+                op: JumpOp::Lt,
+                dst: Reg(1),
+                src: Operand::Imm(3),
+                offset: -3,
+            },
+            Insn::Exit,
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            Insn::Exit,
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_call_sites(vec![1]);
+        assert_eq!(
+            super::verify_with_config(&insns, &cfg, &config).unwrap_err(),
+            VerifyError::UnboundedLoop { pc: 1 }
+        );
     }
 
     #[test]

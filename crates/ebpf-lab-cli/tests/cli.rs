@@ -457,6 +457,38 @@ fn verify_links_relocs_with_named_maps() {
 }
 
 #[test]
+fn subprogram_call_verifies_and_runs() {
+    let fixture_path = fixture("subprog_call.o");
+    let verify = run_ok(&["verify", &fixture_path.to_string_lossy()]);
+    assert!(verify.contains("verified:"), "verify: {verify}");
+    let run = run_ok(&["run", &fixture_path.to_string_lossy()]);
+    assert!(run.contains("exit: 83"), "run: {run}");
+}
+
+#[test]
+fn recursive_subprogram_rejects_verification() {
+    let fixture_path = fixture("subprog_recursive.o");
+    let verify = run_ok(&["verify", "--packet-len", "64", &fixture_path.to_string_lossy()]);
+    assert!(verify.contains("recursive subprogram call"), "verify: {verify}");
+}
+
+#[test]
+fn optimize_refuses_subprogram_calls() {
+    let output = temp_out("subprogram-refusal");
+    let result = run_ok(&[
+        "optimize",
+        &fixture("subprog_call.o").to_string_lossy(),
+        "-o",
+        &output.to_string_lossy(),
+    ]);
+    assert!(
+        result.contains("cannot optimize: program contains subprogram calls (not yet supported)"),
+        "output: {result}"
+    );
+    assert!(!output.exists(), "refused optimization must not write output");
+}
+
+#[test]
 fn run_executes_linked_relocs() {
     // Key 0 is absent from the empty map: lookup misses, exit is XDP_DROP.
     let out = run_ok(&[

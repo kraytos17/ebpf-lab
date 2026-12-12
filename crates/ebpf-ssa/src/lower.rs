@@ -1328,16 +1328,14 @@ mod tests {
         // A swap has no sequential order: refusal, never a miscompile.
         // (Both refusal variants share this sequentializer.)
         for cycle in [SsaError::PhiCycle, SsaError::CallArgCycle] {
-            assert!(
-                order_moves(
-                    vec![
-                        PlacedMove { dst: Reg(1), src: MoveSrc::Reg(Reg(2)) },
-                        PlacedMove { dst: Reg(2), src: MoveSrc::Reg(Reg(1)) },
-                    ],
-                    cycle.clone(),
-                )
-                .is_err()
+            let result = order_moves(
+                vec![
+                    PlacedMove { dst: Reg(1), src: MoveSrc::Reg(Reg(2)) },
+                    PlacedMove { dst: Reg(2), src: MoveSrc::Reg(Reg(1)) },
+                ],
+                cycle,
             );
+            assert!(result.is_err());
         }
     }
 }

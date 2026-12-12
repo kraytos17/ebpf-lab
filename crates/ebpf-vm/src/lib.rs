@@ -33,7 +33,7 @@ pub mod memory;
 pub mod xdp;
 
 use ebpf_isa::insn::{Insn, JumpOp, Reg, Width};
-use exec::{ExecInsn, load};
+use exec::{ExecInsn, load, load_with_subprogram_calls};
 use maps::build_stores;
 use thiserror::Error;
 
@@ -46,6 +46,13 @@ pub use xdp::{XdpAction, annotate_packet_load, parse_eth, parse_ipv4, run_xdp};
 
 /// Number of general-purpose registers (`r0`–`r10`).
 pub const NUM_REGS: usize = 11;
+
+/// Maximum nested subprogram calls supported by this interpreter.
+///
+/// The kernel uses a different frame-counting convention. The local stack
+/// region includes one entry frame plus this many nested frames;
+/// `call_frames_match_stack_region` pins the local constants together.
+pub const MAX_CALL_FRAMES: usize = 8;
 
 /// Execution failure.
 ///
@@ -86,6 +93,12 @@ pub enum VmError {
     #[error("instruction limit of {limit} steps exceeded")]
     StepsExceeded {
         /// Configured step budget.
+        limit: usize,
+    },
+    /// Nested subprogram call depth exceeded.
+    #[error("subprogram call depth exceeds {limit} frames")]
+    CallDepthExceeded {
+        /// Maximum number of nested subprogram frames.
         limit: usize,
     },
     /// Memory fault.
@@ -344,6 +357,8 @@ pub struct Vm {
     memory: MemoryView,
     helpers: HelperRegistry,
     maps: Vec<Option<MapStore>>,
+    call_stack: Vec<usize>,
+    call_sites: Vec<usize>,
 }
 
 impl Vm {
@@ -364,6 +379,8 @@ impl Vm {
             memory: MemoryView::default(),
             helpers: HelperRegistry::empty(),
             maps: Vec::new(),
+            call_stack: Vec::new(),
+            call_sites: Vec::new(),
         }
     }
 
@@ -394,6 +411,8 @@ impl Vm {
             memory: MemoryView::default(),
             helpers: HelperRegistry::with_map_helpers(),
             maps,
+            call_stack: Vec::new(),
+            call_sites: Vec::new(),
         }
     }
 
@@ -411,6 +430,8 @@ impl Vm {
             memory: MemoryView::default(),
             helpers: HelperRegistry::empty(),
             maps: Vec::new(),
+            call_stack: Vec::new(),
+            call_sites: Vec::new(),
         }
     }
 
@@ -454,6 +475,17 @@ impl Vm {
     /// relocations against [`RODATA_BASE`] plus the section offset.
     pub fn install_rodata(&mut self, data: Vec<u8>) {
         self.memory.set_rodata(data);
+    }
+
+    /// Stages linked subprogram call sites and lowers them to absolute targets.
+    ///
+    /// A call site must point to an `Insn::Call` whose immediate is a valid
+    /// decoded instruction index. Programs without this method retain helper
+    /// call semantics at every `Insn::Call`.
+    pub fn install_subprogram_calls(&mut self, calls: &[usize]) {
+        self.call_sites.clear();
+        self.call_sites.extend_from_slice(calls);
+        self.exec = load_with_subprogram_calls(&self.insns, &self.call_sites);
     }
 
     /// Current program counter (decoded index).
@@ -503,6 +535,7 @@ impl Vm {
     /// `inline` so the hot `run()` loop fuses with the dispatch
     /// match instead of paying call/ret per step.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     pub fn step(&mut self) -> StepResult {
         // The fetch bounds-check doubles as jump-target safety: every
         // target was validated at load, so a bad `pc` can only come from
@@ -900,6 +933,44 @@ mod tests {
         // r0=7; r0/=0; exit
         let prog = [w(0xb7, 0, 0, 0, 7), w(0x37, 0, 0, 0, 0), w(0x95, 0, 0, 0, 0)];
         assert_eq!(run_asm(&prog), Ok(0));
+    }
+
+    /// Subprogram calls return through the call stack and isolate stack
+    /// initialization state from the caller's frame.
+    #[test]
+    fn subprogram_call_returns_with_private_stack() {
+        let prog = [
+            w(0xb7, 1, 0, 0, 42),
+            w(0x7b, 10, 1, -8, 0),
+            w(0x85, 1, 0, 0, 6),
+            w(0x79, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+            w(0xb7, 1, 0, 0, 99),
+            w(0x7b, 10, 1, -8, 0),
+            w(0x79, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("program decodes");
+        let mut vm = Vm::new(insns);
+        vm.install_subprogram_calls(&[2]);
+        assert_eq!(vm.run(100), Ok(42));
+    }
+
+    /// The ninth nested frame faults before changing the return stack.
+    #[test]
+    fn subprogram_call_depth_is_bounded() {
+        let mut words = Vec::new();
+        for target in 1..=9 {
+            words.push(w(0x85, 1, 0, 0, target));
+        }
+        words.push(w(0x95, 0, 0, 0, 0));
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("program decodes");
+        let mut vm = Vm::new(insns);
+        vm.install_subprogram_calls(&(0..9).collect::<Vec<_>>());
+        assert_eq!(vm.run(100), Err(VmError::CallDepthExceeded { limit: MAX_CALL_FRAMES }));
     }
 
     #[test]

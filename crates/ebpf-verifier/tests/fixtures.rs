@@ -34,6 +34,24 @@ fn verify_map_bytes(bytes: &[u8]) -> Result<ebpf_verifier::VerifiedProgram, Veri
 }
 
 #[test]
+fn recursive_subprogram_call_rejects() {
+    let words = [
+        [0xb7, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+        [0x85, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        [0x85, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        [0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    let bytes: Vec<u8> = words.into_iter().flatten().collect();
+    let insns = ebpf_isa::decode_program(&bytes).unwrap();
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    let config = ebpf_verifier::VerifyConfig::with_packet_len(64).with_call_sites(vec![1, 2]);
+    assert_matches!(
+        ebpf_verifier::verify_with_config(&insns, &cfg, &config),
+        Err(VerifyError::RecursiveCall { .. })
+    );
+}
+
+#[test]
 fn verify_error_compares_by_value() {
     // `PartialEq` lets tests pin exact diagnostics with `assert_eq!`.
     assert_eq!(

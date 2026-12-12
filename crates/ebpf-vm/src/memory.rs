@@ -27,6 +27,9 @@ use thiserror::Error;
 /// Size of the eBPF stack in bytes (matches the kernel).
 pub const STACK_SIZE: usize = 512;
 
+/// Lowest address reserved for the entry frame plus nested call frames.
+pub const STACK_REGION_LOW: i64 = STACK_BASE - 512 * 9;
+
 /// Virtual address held in `r10` (the frame pointer).
 ///
 /// The stack occupies `[STACK_BASE - STACK_SIZE, STACK_BASE)`. The base is
@@ -237,13 +240,14 @@ impl StackMemory {
     /// `0 <= off <= 512`, which always fits.
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     #[inline]
-    fn index(addr: i64, size: MemSize) -> Result<usize, MemError> {
+    fn index(addr: i64, size: MemSize, base: i64) -> Result<usize, MemError> {
+        let low = base - Self::LEN;
         let width = i64::from(size.bytes());
         // `checked_sub` keeps the check itself overflow-free; a single
         // range test then covers both ends (no per-call `try_from` on the
         // constant length, no closure allocation).
         let off = addr
-            .checked_sub(Self::LOW)
+            .checked_sub(low)
             .ok_or_else(|| MemError::StackOverflow { addr, size: size.bytes() })?;
         if off < 0 || off > Self::LEN - width {
             return Err(MemError::StackOverflow { addr, size: size.bytes() });
@@ -285,8 +289,14 @@ impl StackMemory {
     }
 
     #[inline]
-    fn load(&self, addr: i64, size: MemSize, align_checks: bool) -> Result<i64, MemError> {
-        let i = Self::index(addr, size)?;
+    fn load(
+        &self,
+        addr: i64,
+        size: MemSize,
+        align_checks: bool,
+        base: i64,
+    ) -> Result<i64, MemError> {
+        let i = Self::index(addr, size, base)?;
         if align_checks {
             check_alignment(addr, size)?;
         }
@@ -325,8 +335,9 @@ impl StackMemory {
         size: MemSize,
         value: i64,
         align_checks: bool,
+        base: i64,
     ) -> Result<(), MemError> {
-        let i = Self::index(addr, size)?;
+        let i = Self::index(addr, size, base)?;
         if align_checks {
             check_alignment(addr, size)?;
         }
@@ -359,6 +370,8 @@ impl Default for StackMemory {
 #[derive(Debug, Clone)]
 pub struct MemoryView {
     stack: StackMemory,
+    saved_stacks: Vec<(StackMemory, i64)>,
+    stack_base: i64,
     packet: Option<PacketBuffer>,
     xdp_md: [u8; XDP_MD_LEN],
     map_scratch: Vec<u8>,
@@ -372,6 +385,8 @@ impl Default for MemoryView {
     fn default() -> Self {
         Self {
             stack: StackMemory::default(),
+            saved_stacks: Vec::new(),
+            stack_base: STACK_BASE,
             packet: None,
             xdp_md: [0u8; XDP_MD_LEN],
             map_scratch: Vec::new(),
@@ -382,6 +397,21 @@ impl Default for MemoryView {
 }
 
 impl MemoryView {
+    /// Pushes a zeroed private stack frame for a subprogram call.
+    pub(crate) fn push_stack_frame(&mut self) -> i64 {
+        self.saved_stacks.push((std::mem::take(&mut self.stack), self.stack_base));
+        self.stack_base = self.stack_base.saturating_sub(StackMemory::LEN);
+        self.stack_base
+    }
+
+    /// Restores the caller's stack after a subprogram returns.
+    pub(crate) fn pop_stack_frame(&mut self) -> Option<i64> {
+        let (caller, base) = self.saved_stacks.pop()?;
+        self.stack = caller;
+        self.stack_base = base;
+        Some(base)
+    }
+
     /// Classify an address into its region.
     ///
     /// Stack-shaped addresses classify as [`MemRegion::Stack`] even when the
@@ -403,7 +433,7 @@ impl MemoryView {
     #[must_use]
     #[inline]
     pub const fn classify(addr: i64) -> MemRegion {
-        if addr >= StackMemory::LOW && addr <= STACK_BASE {
+        if addr >= STACK_REGION_LOW && addr <= STACK_BASE {
             MemRegion::Stack
         } else if addr >= RODATA_BASE {
             MemRegion::Rodata
@@ -517,7 +547,7 @@ impl MemoryView {
     #[inline]
     pub fn load(&self, addr: i64, size: MemSize) -> Result<i64, MemError> {
         match Self::classify(addr) {
-            MemRegion::Stack => self.stack.load(addr, size, self.align_checks),
+            MemRegion::Stack => self.stack.load(addr, size, self.align_checks, self.stack_base),
             MemRegion::Packet => {
                 let Some(packet) = self.packet.as_ref() else {
                     return Err(MemError::NoPacket);
@@ -558,8 +588,8 @@ impl MemoryView {
     fn load_bytes_bulk(&self, addr: i64, len: usize) -> Option<Vec<u8>> {
         match Self::classify(addr) {
             MemRegion::Stack => {
-                let off =
-                    addr.checked_sub(StackMemory::LOW).and_then(|o| usize::try_from(o).ok())?;
+                let low = self.stack_base - StackMemory::LEN;
+                let off = addr.checked_sub(low).and_then(|o| usize::try_from(o).ok())?;
                 let end = off.checked_add(len)?;
                 if end > STACK_SIZE || !(off..end).all(|i| self.stack.is_init(i, 1)) {
                     return None;
@@ -701,7 +731,9 @@ impl MemoryView {
     #[inline]
     pub fn store(&mut self, addr: i64, size: MemSize, value: i64) -> Result<(), MemError> {
         match Self::classify(addr) {
-            MemRegion::Stack => self.stack.store(addr, size, value, self.align_checks),
+            MemRegion::Stack => {
+                self.stack.store(addr, size, value, self.align_checks, self.stack_base)
+            }
             MemRegion::MapScratch => self.scratch_store(addr, size, value),
             MemRegion::Packet | MemRegion::XdpMd | MemRegion::Rodata | MemRegion::Unknown => {
                 Err(MemError::OutOfBounds { addr, size: size.bytes() })
@@ -754,6 +786,12 @@ mod tests {
         assert_eq!(mem.load(STACK_BASE - 8, MemSize::W).unwrap(), 0x0506_0708);
         assert_eq!(mem.load(STACK_BASE - 8, MemSize::H).unwrap(), 0x0708);
         assert_eq!(mem.load(STACK_BASE - 8, MemSize::B).unwrap(), 0x08);
+    }
+
+    #[test]
+    fn call_frames_match_stack_region() {
+        assert_eq!(STACK_REGION_LOW, STACK_BASE - 512 * 9);
+        assert_eq!(crate::MAX_CALL_FRAMES, 8);
     }
 
     #[test]

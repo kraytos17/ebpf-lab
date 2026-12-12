@@ -214,14 +214,16 @@ struct DecodedProgram {
     meta: ebpf_elf::ElfProgram,
     /// Decoded instructions shared by every downstream stage.
     insns: Vec<ebpf_isa::Insn>,
+    /// Decoded indices of linked subprogram call instructions.
+    call_sites: Vec<usize>,
 }
 
 impl DecodedProgram {
     /// Decode one loaded program, keeping its metadata alongside.
-    fn decode(prog: ebpf_elf::ElfProgram) -> anyhow::Result<Self> {
+    fn decode(prog: ebpf_elf::ElfProgram, call_sites: Vec<usize>) -> anyhow::Result<Self> {
         let insns = ebpf_isa::decode_program(&prog.bytes)
             .with_context(|| format!("decoding program `{}`", prog.name))?;
-        Ok(Self { meta: prog, insns })
+        Ok(Self { meta: prog, insns, call_sites })
     }
 }
 
@@ -262,7 +264,11 @@ fn load_decoded_with_maps(
     load_programs(path)?
         .into_iter()
         .map(|mut prog| {
-            if !prog.relocations.is_empty() {
+            let mut call_sites = Vec::new();
+            if prog.relocations.is_empty() {
+                prog.resolve_call_relocs(&mut call_sites)
+                    .with_context(|| format!("linking program `{}`", prog.name))?;
+            } else {
                 let data = data_table(&prog);
                 // A map name colliding with a data section name would
                 // mislink silently one layer down (`resolve_all_relocs`
@@ -273,10 +279,10 @@ fn load_decoded_with_maps(
                         prog.name
                     );
                 }
-                prog.resolve_all_relocs(&table, &data)
+                prog.resolve_all_relocs(&table, &data, &mut call_sites)
                     .with_context(|| format!("linking program `{}`", prog.name))?;
             }
-            DecodedProgram::decode(prog)
+            DecodedProgram::decode(prog, call_sites)
         })
         .collect()
 }
@@ -407,6 +413,7 @@ fn cmd_verify(
         packet_len,
         data_len: None,
         max_loop_steps: Some(max_loop_steps),
+        call_sites: Vec::new(),
     };
 
     for prog in &load_decoded_with_maps(path, &descs)? {
@@ -415,6 +422,7 @@ fn cmd_verify(
         let staged = stage_data(&prog.meta);
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
+            call_sites: prog.call_sites.clone(),
             ..base_config.clone()
         };
 
@@ -468,11 +476,13 @@ fn cmd_run(path: &Path, trace: bool, maps: Option<&PathBuf>) -> anyhow::Result<(
         // Stage linked read-only data before execution (empty when the
         // object carries no data sections).
         let staged = stage_data(&prog.meta);
+        let call_sites = prog.call_sites.clone();
         let mut vm = if stores.is_empty() {
             ebpf_vm::Vm::new(prog.insns)
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+        vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);
         }
@@ -538,6 +548,7 @@ fn cmd_xdp(
         packet_len: Some(packet.len()),
         data_len: None,
         max_loop_steps: Some(max_loop_steps),
+        call_sites: Vec::new(),
     };
 
     let descs = config.maps.clone();
@@ -551,6 +562,7 @@ fn cmd_xdp(
         let staged = stage_data(&prog.meta);
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
+            call_sites: prog.call_sites.clone(),
             ..config.clone()
         };
         let cfg = ebpf_cfg::build_cfg(&prog.insns)
@@ -561,11 +573,13 @@ fn cmd_xdp(
         }
         // Verified: stage the packet and step manually so `--trace` can
         // annotate packet loads with decoded header fields.
+        let call_sites = prog.call_sites.clone();
         let mut vm = if stores.iter().all(Option::is_none) {
             ebpf_vm::Vm::new(prog.insns)
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+        vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);
         }
@@ -653,6 +667,10 @@ fn cmd_optimize(path: &Path, output: &Path) -> anyhow::Result<()> {
     };
     // Analysis refusals print like `verify`'s rejections and exit
     // zero; only IO failures are fatal.
+    if !prog.call_sites.is_empty() {
+        println!("error: cannot optimize: program contains subprogram calls (not yet supported)");
+        return Ok(());
+    }
     let outcome = (|| -> anyhow::Result<(usize, Vec<u8>)> {
         let cfg = ebpf_cfg::build_cfg(&prog.insns)
             .with_context(|| format!("building CFG for `{}`", prog.meta.name))?;

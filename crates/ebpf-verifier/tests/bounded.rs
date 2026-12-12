@@ -96,6 +96,7 @@ fn loop_accepts_across_widening_thresholds() {
             packet_len: None,
             data_len: None,
             max_loop_steps: None,
+            call_sites: Vec::new(),
         };
         ebpf_verifier::verify_with_config(&insns, &cfg, &config)
             .unwrap_or_else(|e| panic!("threshold {threshold} should accept: {e}"));

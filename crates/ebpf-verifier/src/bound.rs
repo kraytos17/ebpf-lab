@@ -66,11 +66,47 @@ pub fn enforce_loop_bounds(
     snapshots: &[Option<[RegType; 11]>],
     max_steps: Option<u64>,
 ) -> Result<Vec<LoopBound>, VerifyError> {
+    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, cfg.entry, None)
+}
+
+/// Enforces only the natural loops owned by one linked subprogram entry.
+///
+/// # Errors
+///
+/// Returns [`VerifyError::UnboundedLoop`] for unprovable loops and
+/// [`VerifyError::LoopBudgetExceeded`] when a proven loop exceeds the budget.
+pub fn enforce_loop_bounds_for_entry(
+    cfg: &Cfg,
+    insns: &[Insn],
+    snapshots: &[Option<[RegType; 11]>],
+    max_steps: Option<u64>,
+    entry_pc: usize,
+    owners: &[usize],
+) -> Result<Vec<LoopBound>, VerifyError> {
+    let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
+    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, entry, Some((entry_pc, owners)))
+}
+
+/// Enforces loop bounds for loops dominated from `entry`, optionally filtered
+/// to the basic blocks owned by that linked subprogram.
+fn enforce_loop_bounds_inner(
+    cfg: &Cfg,
+    insns: &[Insn],
+    snapshots: &[Option<[RegType; 11]>],
+    max_steps: Option<u64>,
+    entry: NodeIndex,
+    owner: Option<(usize, &[usize])>,
+) -> Result<Vec<LoopBound>, VerifyError> {
     if !ebpf_cfg::has_back_edge(cfg) {
         return Ok(Vec::new());
     }
 
-    let (loops, dom) = natural_loops(cfg);
+    let (mut loops, dom) = natural_loops(cfg, entry);
+    if let Some((entry_pc, owners)) = owner {
+        loops.retain(|loop_desc| {
+            loop_desc.body.iter().all(|node| owners.get(node.index()) == Some(&entry_pc))
+        });
+    }
     // Inner-first: strictly smaller bodies solve before the bodies that
     // contain them, so enclosing totals can substitute inner ones (the
     // `totals[j]` lookup below always hits — failure returns early).
@@ -99,6 +135,36 @@ pub fn enforce_loop_bounds(
     Ok(out)
 }
 
+/// Rejects linked subprogram calls inside loops until callee cost composes.
+///
+/// # Errors
+///
+/// Returns [`VerifyError::UnboundedLoop`] when a call site belongs to a natural loop.
+pub fn ensure_calls_outside_loops(
+    cfg: &Cfg,
+    call_sites: &[usize],
+    entry_pc: usize,
+    owners: &[usize],
+) -> Result<(), VerifyError> {
+    if call_sites.is_empty() || !ebpf_cfg::has_back_edge(cfg) {
+        return Ok(());
+    }
+    let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
+    let (loops, _) = natural_loops(cfg, entry);
+    for loop_desc in loops {
+        if !loop_desc.body.iter().all(|node| owners.get(node.index()) == Some(&entry_pc)) {
+            continue;
+        }
+        for &pc in call_sites {
+            let block = cfg.block_at(ebpf_cfg::Pc(pc));
+            if owners.get(block.index()) == Some(&entry_pc) && loop_desc.body.contains(&block) {
+                return Err(VerifyError::UnboundedLoop { pc });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A natural loop: back-edge plus attributed body.
 struct NaturalLoop {
     header: NodeIndex,
@@ -112,13 +178,23 @@ struct NaturalLoop {
 /// The body is the reverse reachable set from the latch stopping at the
 /// header (both endpoints included). Self-edges (`ja -1`) are loops with
 /// a one-block body.
-fn natural_loops(cfg: &Cfg) -> (Vec<NaturalLoop>, Dominators<NodeIndex>) {
-    let dom = petgraph::algo::dominators::simple_fast(&cfg.graph, cfg.entry);
+fn natural_loops(cfg: &Cfg, entry: NodeIndex) -> (Vec<NaturalLoop>, Dominators<NodeIndex>) {
+    let dom = petgraph::algo::dominators::simple_fast(&cfg.graph, entry);
     let dominates =
         |a: NodeIndex, b: NodeIndex| dom.dominators(b).is_some_and(|mut it| it.any(|n| n == a));
 
     let mut loops = Vec::new();
+    let mut reachable = HashSet::new();
+    let mut stack = vec![entry];
+    while let Some(node) = stack.pop() {
+        if reachable.insert(node) {
+            stack.extend(cfg.graph.neighbors(node));
+        }
+    }
     for edge in cfg.graph.edge_references() {
+        if !reachable.contains(&edge.source()) {
+            continue;
+        }
         let (latch, header) = (edge.source(), edge.target());
         if latch != header && !dominates(header, latch) {
             continue;
@@ -521,7 +597,7 @@ fn count_traversals(
             } else if lo >= edge {
                 0
             } else {
-                div_ceil(i128::from(edge) - i128::from(lo), i128::from(stride))
+                i128::from(edge.abs_diff(lo).div_ceil(stride.unsigned_abs()))
             }
         }
         Cc::Above { bound, strict, .. } => {
@@ -537,7 +613,7 @@ fn count_traversals(
             } else if hi <= edge {
                 0
             } else {
-                div_ceil(i128::from(hi) - i128::from(edge), i128::from(-stride))
+                i128::from(hi.abs_diff(edge).div_ceil(stride.unsigned_abs()))
             }
         }
         Cc::Eq { bound, hold } => {
@@ -565,12 +641,6 @@ fn count_traversals(
         }
     };
     Ok(traversals)
-}
-
-/// Ceiling division for positive operands.
-fn div_ceil(a: i128, b: i128) -> i128 {
-    debug_assert!(a >= 0 && b > 0);
-    (a + b - 1) / b
 }
 
 /// Continue-condition after taken-ness normalization.

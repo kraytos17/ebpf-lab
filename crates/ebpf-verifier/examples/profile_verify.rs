@@ -90,6 +90,7 @@ fn main() {
             packet_len: None,
             data_len: None,
             max_loop_steps: None,
+            call_sites: Vec::new(),
         };
 
         // Sized so a capture spans several seconds at samply's 1 ms sampling rate.
@@ -108,9 +109,9 @@ fn main() {
         packet_len: None,
         data_len: None,
         max_loop_steps: None,
+        call_sites: Vec::new(),
     };
-
-    let map_acc = run_case(&map_insns, &map_config, 3_000_000);
+    let map_cfgacc = run_case(&map_insns, &map_config, 3_000_000);
     let xdp_bytes = fixture("xdp_ethertype_pass.bin");
     let xdp_insns = ebpf_isa::decode_program(&xdp_bytes).expect("xdp fixture decodes");
     let xdp_config = VerifyConfig {
@@ -119,8 +120,8 @@ fn main() {
         packet_len: Some(54),
         data_len: None,
         max_loop_steps: None,
+        call_sites: Vec::new(),
     };
-
-    let xdp_acc = run_case(&xdp_insns, &xdp_config, 3_000_000);
-    println!("map_pc={map_acc} xdp_pc={xdp_acc}");
+    let xdp_cfgacc = run_case(&xdp_insns, &xdp_config, 3_000_000);
+    println!("map_pc={map_cfgacc} xdp_pc={xdp_cfgacc}");
 }
