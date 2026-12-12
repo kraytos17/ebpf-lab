@@ -293,6 +293,7 @@ fn rewrite_uses(insn: &mut SsaInsn, from: SsaValue, to: SsaValue) -> bool {
             if changed {
                 *base = to;
             }
+
             changed |= operand(src, from, to);
             changed
         }
@@ -526,6 +527,7 @@ fn unreachable_block_eliminate(prog: &mut SsaProgram) -> bool {
         if !prog.graph[node].live {
             continue;
         }
+
         let bb = &prog.graph[node];
         for insn in &prog.insns[bb.start..bb.end] {
             // Seeds join the reachable set at push time: the BFS below

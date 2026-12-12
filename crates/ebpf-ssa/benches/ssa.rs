@@ -40,7 +40,9 @@ fn bench_ssa(c: &mut Criterion) {
         group.bench_function(format!("{stem}/build"), |b| {
             b.iter_batched(
                 || (insns.clone(), cfg.clone()),
-                |(insns, cfg)| black_box(ebpf_ssa::build_ssa(black_box(&insns), black_box(&cfg))),
+                |(insns, cfg)| {
+                    black_box(ebpf_ssa::build_ssa(black_box(&insns), black_box(&cfg), &[]))
+                },
                 BatchSize::SmallInput,
             );
         });

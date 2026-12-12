@@ -31,11 +31,11 @@ fn main() {
     // Sized so a capture spans several seconds at samply's 1 ms sampling rate.
     let mut acc = 0usize;
     for _ in 0..200_000 {
-        let mut prog =
-            ebpf_ssa::build_ssa(black_box(&insns), black_box(&cfg)).expect("driver program builds");
+        let mut prog = ebpf_ssa::build_ssa(black_box(&insns), black_box(&cfg), &[])
+            .expect("driver program builds");
+
         ebpf_ssa::optimize(&mut prog);
         acc = acc.wrapping_add(black_box(prog.len()));
-
         let (lowered, _) = ebpf_ssa::lower(black_box(&prog)).expect("driver program lowers");
         acc = acc.wrapping_add(black_box(lowered.len()));
     }

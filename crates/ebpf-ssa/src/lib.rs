@@ -323,6 +323,8 @@ impl SsaInsn {
             | Self::BinOp { dst, .. }
             | Self::LoadImm64 { dst, .. }
             | Self::Call { dst, .. }
+            | Self::SubCall { dst, .. }
+            | Self::EntryParam { dst, .. }
             | Self::Phi { dst, .. } => Some(*dst),
             Self::Load { dst, .. } => *dst,
             Self::Store { .. } | Self::Br { .. } | Self::Ja { .. } | Self::Exit { .. } => None,

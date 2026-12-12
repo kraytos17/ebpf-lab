@@ -204,6 +204,34 @@ struct LinkOptions<'a> {
     call_sites: Option<&'a str>,
 }
 
+/// Parse `--call-sites 2,7` into decoded indices (empty when the flag
+/// is absent). Non-numeric components reject with the flag's spelling.
+fn parse_call_sites(flag: Option<&str>) -> anyhow::Result<Vec<usize>> {
+    let Some(flag) = flag else { return Ok(Vec::new()) };
+    flag.split(',')
+        .map(|part| {
+            part.trim().parse::<usize>().with_context(|| {
+                format!("parsing --call-sites {flag:?}: {part:?} is not a decoded index")
+            })
+        })
+        .collect()
+}
+
+/// Merge linked and CLI-supplied call sites (sorted, deduplicated) and
+/// reject out-of-range entries before staging.
+fn merge_call_sites(prog: &DecodedProgram, flag: Option<&str>) -> anyhow::Result<Vec<usize>> {
+    let mut sites = prog.call_sites.clone();
+    sites.extend(parse_call_sites(flag)?);
+    sites.sort_unstable();
+    sites.dedup();
+    for &site in &sites {
+        if site >= prog.insns.len() {
+            anyhow::bail!("call site {site} out of range for {} instructions", prog.insns.len());
+        }
+    }
+    Ok(sites)
+}
+
 /// Load map descriptors from a `--maps` JSON file.
 ///
 /// Returns an empty vec when `path` is `None` (no maps: map-helper calls
@@ -801,6 +829,10 @@ fn cmd_optimize(path: &Path, output: &Path) -> anyhow::Result<()> {
             fs::write(output, &bytes)
                 .with_context(|| format!("writing optimized output `{}`", output.display()))?;
             println!("optimized: {} -> {} instructions", prog.insns.len(), new_len);
+            if !sites.is_empty() {
+                let list = sites.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+                println!("subprogram calls at: {list}");
+            }
         }
         Err(e) => println!("error: {e:#}"),
     }
@@ -860,16 +892,27 @@ fn main() -> anyhow::Result<()> {
             packet.as_ref(),
             *packet_len,
         ),
-        Command::Xdp { input, packet, trace, maps, target_btf, max_iterations, max_loop_steps } => {
-            cmd_xdp(
-                &input.path,
-                packet,
-                *trace,
-                LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
-                *max_iterations,
-                *max_loop_steps,
-            )
-        }
+        Command::Xdp {
+            input,
+            packet,
+            trace,
+            maps,
+            target_btf,
+            call_sites,
+            max_iterations,
+            max_loop_steps,
+        } => cmd_xdp(
+            &input.path,
+            packet,
+            *trace,
+            LinkOptions {
+                maps: maps.as_ref(),
+                target_btf: target_btf.as_ref(),
+                call_sites: call_sites.as_deref(),
+            },
+            *max_iterations,
+            *max_loop_steps,
+        ),
         Command::Optimize { input, output } => cmd_optimize(&input.path, output),
     }
 }

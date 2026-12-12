@@ -119,6 +119,7 @@ pub fn build_ssa(insns: &[Insn], cfg: &Cfg, call_sites: &[usize]) -> Result<SsaP
             if node == entry {
                 builder.callee_prelude(node);
             }
+
             builder.fill(node)?;
             builder.filled[node.index()] = true;
             builder.seal(node);
@@ -392,6 +393,7 @@ impl<'a> Builder<'a> {
                 return value;
             }
         }
+
         // Merge: mint the phi BEFORE resolving operands so backedge
         // cycles terminate (the classic cycle-break).
         let (value, pos) = self.mint_phi(block, reg);
@@ -408,7 +410,6 @@ impl<'a> Builder<'a> {
     fn mint_phi(&mut self, block: NodeIndex, reg: Reg) -> (SsaValue, usize) {
         let value = self.fresh();
         self.cur[block.index()][reg.index()] = Some(value);
-
         let pos = self.heads[block.index()].len();
         self.emit_head(block, SsaInsn::Phi { dst: value, inputs: Vec::new() });
         if block == self.cfg.entry && self.entry_loop {
@@ -471,6 +472,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Fill one block: translate each instruction, threading versions.
+    #[allow(clippy::too_many_lines)]
     fn fill(&mut self, block: NodeIndex) -> Result<(), SsaError> {
         // Copy the range up front: the loop below mutates builder state.
         let (start, end) = {
@@ -667,7 +669,6 @@ impl<'a> Builder<'a> {
         for node in graph.node_indices() {
             let i = node.index();
             let start = insns.len();
-
             head_lens[i] = self.heads[i].len();
             insns.append(&mut self.heads[i]);
             insns.append(&mut self.bodies[i]);
@@ -935,7 +936,10 @@ mod tests {
         // Unknown-class words may still fail CFG or SSA: either refusal is
         // a sound verdict, but SSA must never accept silently.
         if let Ok(cfg) = ebpf_cfg::build_cfg(&insns) {
-            assert_matches!(build_ssa(&insns, &cfg), Err(SsaError::IllegalInstruction { pc: 0 }));
+            assert_matches!(
+                build_ssa(&insns, &cfg, &[]),
+                Err(SsaError::IllegalInstruction { pc: 0 })
+            );
         }
     }
 
@@ -944,5 +948,69 @@ mod tests {
         let insns = decode(&w(0x95, 0, 0, 0, 0));
         let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
         assert_matches!(build_ssa(&[], &cfg, &[]), Err(SsaError::EmptyProgram));
+    }
+
+    /// Main calls a leaf twice; the leaf spills its argument and
+    /// returns it incremented. Raw source bits stay helper-shaped: the
+    /// sidecar alone decides.
+    fn subcall_program() -> (Vec<Insn>, ebpf_cfg::Cfg) {
+        let bytes = [
+            w(0xb7, 1, 0, 0, 20),
+            w(0x85, 0, 0, 0, 4),
+            w(0x85, 0, 0, 0, 4),
+            w(0x95, 0, 0, 0, 0),
+            w(0x7b, 10, 1, -8, 0),
+            w(0x79, 0, 10, -8, 0),
+            w(0x07, 0, 0, 0, 1),
+            w(0x95, 0, 0, 0, 0),
+        ]
+        .concat();
+        let insns = decode(&bytes);
+        let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
+        (insns, cfg)
+    }
+
+    /// Call sites link to subprogram calls into the leaf block, and the
+    /// callee entry carries a parameter definition per `r0`–`r9`.
+    #[test]
+    fn subcall_sites_link() {
+        let (insns, cfg) = subcall_program();
+        let prog = build_ssa(&insns, &cfg, &[1, 2]).expect("ssa builds");
+        let subs: Vec<_> = prog
+            .insns
+            .iter()
+            .filter_map(|i| match i {
+                SsaInsn::SubCall { target, .. } => Some(*target),
+                _ => None,
+            })
+            .collect();
+        // Both sites target the same callee entry (never the main
+        // entry: flat indices shift under head prepending, so compare
+        // blocks, not positions).
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0], subs[1]);
+        let leaf = subs[0];
+        assert_ne!(leaf, prog.entry);
+        let params = prog.insns[prog.graph[leaf].start..prog.graph[leaf].end]
+            .iter()
+            .filter(|i| matches!(i, SsaInsn::EntryParam { .. }))
+            .count();
+        assert_eq!(params, 10);
+    }
+
+    /// Misplaced sites fail closed: a non-call, an out-of-range
+    /// target, and a mid-block target each name their site.
+    #[test]
+    fn bad_call_site_shapes() {
+        let (mut insns, cfg) = subcall_program();
+        assert_matches!(build_ssa(&insns, &cfg, &[0]), Err(SsaError::BadCallSite { pc: 0 }));
+        let mut oob = insns.clone();
+        oob[1] = Insn::Call { func: 99 };
+        let cfg = ebpf_cfg::build_cfg(&oob).expect("cfg builds");
+        assert_matches!(build_ssa(&oob, &cfg, &[1]), Err(SsaError::BadCallSite { pc: 1 }));
+        // Mid-block target: slot 5 is the leaf's load, not a head.
+        insns[1] = Insn::Call { func: 5 };
+        let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
+        assert_matches!(build_ssa(&insns, &cfg, &[1]), Err(SsaError::BadCallSite { pc: 1 }));
     }
 }

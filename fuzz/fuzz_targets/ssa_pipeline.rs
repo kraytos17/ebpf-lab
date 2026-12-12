@@ -85,7 +85,6 @@ fuzz_target!(|data: &[u8]| {
 
     let Ok(cfg) = ebpf_cfg::build_cfg(&insns) else { return };
     let Ok(mut prog) = ebpf_ssa::build_ssa(&insns, &cfg, &[]) else { return };
-    
     ebpf_ssa::optimize(&mut prog);
     let Ok((lowered, sites)) = ebpf_ssa::lower(&prog) else { return };
     // Fuzz bytes carry no relocations, so construction sees no call

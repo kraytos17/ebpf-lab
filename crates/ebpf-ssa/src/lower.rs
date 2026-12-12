@@ -136,6 +136,7 @@ impl BlockMeta {
             if !prog.graph[node].live {
                 continue;
             }
+
             let bb = &prog.graph[node];
             for insn in &prog.insns[bb.start..bb.end] {
                 // Seeds join the reachable set at push time: the BFS
@@ -407,6 +408,7 @@ impl<'p> Lower<'p> {
             });
             self.fixups.push((idx, Target::Block(tramp.target)));
         }
+
         let sites = self.resolve_subcalls()?;
         let out = self.resolve_fixups()?;
         Ok((out, sites))
@@ -427,6 +429,7 @@ impl<'p> Lower<'p> {
             if at == usize::MAX {
                 return Err(SsaError::CallTargetTooFar { pc: pos });
             }
+
             let func = u32::try_from(at).map_err(|_| SsaError::CallTargetTooFar { pc: pos })?;
             match self.out.get_mut(pos) {
                 Some(Insn::Call { func: slot }) => *slot = func,
@@ -535,7 +538,6 @@ impl<'p> Lower<'p> {
         let bb = &self.prog.graph[block];
         // Snapshot the range: emission borrows mutably below.
         let (start, end) = (bb.start, bb.end);
-
         self.emitted_at[block.index()] = self.out.len();
         // Snapshot end-moves (they were collected pre-emission).
         let moves = mem::take(&mut self.end_moves[block.index()]);
@@ -636,6 +638,14 @@ impl<'p> Lower<'p> {
                 SsaInsn::Call { dst, func, args } => {
                     self.emit_call(*dst, *func, *args, start + k)?;
                 }
+                SsaInsn::SubCall { dst, target, args } => {
+                    // Same shuffle as a helper call; the placeholder
+                    // immediate is patched post-layout (the target block
+                    // may move), and the emitted position joins the
+                    // renumbered sidecar the VM stages.
+                    let call_pos = self.emit_call(*dst, u32::MAX, *args, start + k)?;
+                    self.subcall_patches.push((call_pos, *target));
+                }
             }
             // Stop at the first control op: any tail is dead by
             // construction (every jump target/fallthrough is a leader).
@@ -643,6 +653,7 @@ impl<'p> Lower<'p> {
                 break;
             }
         }
+
         // End-moves for edges OUT of this block execute here, after the
         // body and before this block's own control op.
         let moves = order_moves(moves, SsaError::PhiCycle)?;
@@ -749,6 +760,7 @@ impl<'p> Lower<'p> {
             })
             .collect();
 
+        let dst_homes: Vec<Reg> = shuffle.iter().map(|m| m.dst).collect();
         // The result home is dead until the call writes it: a temp there
         // would be overwritten by the result move before its restore
         // reads it back, so it is excluded like the other live homes.
@@ -1422,6 +1434,7 @@ mod tests {
                 block_of_pos[bb.start..bb.end].fill(node.index());
             }
         }
+
         let mut pinned = 0;
         for (pos, value) in prog.reg_uses() {
             let block = block_of_pos[pos];

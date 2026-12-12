@@ -81,7 +81,6 @@ impl Liveness {
         let uses = prog.reg_uses();
         let starts = prog.start_uses();
         let ranges = live_ranges_from(prog, &uses, &starts);
-
         // Call sites (flat positions, live blocks only) gate `r0` homing:
         // anything live across a call can never sit in `r0`. Block-ordered,
         // so it stays a separate walk over live block ranges.
