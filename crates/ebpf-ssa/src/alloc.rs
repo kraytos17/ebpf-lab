@@ -92,7 +92,7 @@ impl Liveness {
                 continue;
             }
             for (i, insn) in prog.insns[bb.start..bb.end].iter().enumerate() {
-                if matches!(insn, SsaInsn::Call { .. }) {
+                if matches!(insn, SsaInsn::Call { .. } | SsaInsn::SubCall { .. }) {
                     calls.push(bb.start + i);
                 }
             }
@@ -265,7 +265,7 @@ pub(crate) fn allocate(prog: &SsaProgram, live: &Liveness) -> Result<Allocation,
             }
             // Call-argument preferences (calls are rare, but the table is
             // built once and read per version below).
-            SsaInsn::Call { args, .. } => {
+            SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
                 for (i, arg) in args.iter().enumerate() {
                     if let Some(id) = arg.checked_index(count)
                         && let Ok(n) = u8::try_from(i + 1)
@@ -276,6 +276,14 @@ pub(crate) fn allocate(prog: &SsaProgram, live: &Liveness) -> Result<Allocation,
                 }
             }
             // Pinned pseudos take their conventional homes while live.
+            SsaInsn::EntryParam { dst, reg } => {
+                if let Some(id) = dst.checked_index(count)
+                    && used[id]
+                {
+                    homes[id] = Some(*reg);
+                    active.push((*reg, ranges[id].1, Some(id)));
+                }
+            }
             SsaInsn::FramePtr { dst } => {
                 if let Some(id) = dst.checked_index(count)
                     && used[id]
@@ -396,7 +404,7 @@ mod tests {
     fn build(bytes: &[u8]) -> (SsaProgram, Vec<ebpf_isa::Insn>) {
         let insns = ebpf_isa::decode_program(bytes).unwrap();
         let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
-        let prog = crate::build_ssa(&insns, &cfg).unwrap();
+        let prog = crate::build_ssa(&insns, &cfg, &[]).unwrap();
         (prog, insns)
     }
 

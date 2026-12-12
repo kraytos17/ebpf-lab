@@ -35,12 +35,13 @@
 //! let bytes = [0xb7u8, 0x00, 0, 0, 1, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
 //! let insns = decode_program(&bytes).unwrap();
 //! let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
-//! let mut prog = ebpf_ssa::build_ssa(&insns, &cfg).unwrap();
+//! let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[]).unwrap();
 //! ebpf_ssa::optimize(&mut prog);
-//! let out = ebpf_ssa::lower(&prog).unwrap();
+//! let (out, calls) = ebpf_ssa::lower(&prog).unwrap();
 //! // Fully optimized (the constant move folds, dead pseudos sweep):
 //! // `mov r0, 1; exit`, unchanged in size here but canonicalized.
 //! assert_eq!(out.len(), 2);
+//! assert!(calls.is_empty());
 //! ```
 
 pub mod alloc;
@@ -51,6 +52,7 @@ mod opt;
 use std::fmt;
 
 use ebpf_cfg::EdgeKind;
+use ebpf_isa::Reg;
 use ebpf_isa::insn::{AluOp, JumpOp, MemSize, Width};
 use petgraph::graph::{DiGraph, NodeIndex};
 use thiserror::Error;
@@ -241,6 +243,24 @@ pub enum SsaInsn {
         /// Current versions of `r1`–`r5`.
         args: [SsaValue; 5],
     },
+    /// Subprogram call over the current `r1–r5` versions (same
+    /// conservative liveness as [`SsaInsn::Call`]). Defines a fresh
+    /// `r0` only; lowering emits the same shuffle plus a linked call
+    /// whose immediate is the remapped output index, and records the
+    /// renumbered call site. `target` is the callee entry block:
+    /// blocks are never removed (only flagged dead), so the index
+    /// stays valid through every pass without remapping. Always kept.
+    SubCall {
+        /// Defined version (`r0`).
+        dst: SsaValue,
+        /// Callee entry block (resolved at lowering via its first
+        /// emitted index — correct even when leading body insns are
+        /// eliminated, since execution must begin at the first live
+        /// one).
+        target: NodeIndex,
+        /// Current versions of `r1`–`r5`.
+        args: [SsaValue; 5],
+    },
     /// Merge of predecessor versions (one operand per CFG predecessor;
     /// duplicates kept, order matches edge order).
     Phi {
@@ -268,6 +288,17 @@ pub enum SsaInsn {
     Ja {
         /// Target block.
         target: NodeIndex,
+    },
+    /// Callee parameter: an unknown input arriving in `reg` (one per
+    /// `r0`–`r9` at each callee entry). Pinned to its home like
+    /// [`SsaInsn::FramePtr`] — lowering emits nothing, the value is
+    /// already there per the call shuffle. Never folded: inputs are
+    /// opaque by construction.
+    EntryParam {
+        /// Defined version.
+        dst: SsaValue,
+        /// Home register (the calling convention slot).
+        reg: Reg,
     },
     /// Program exit through an `r0` version (emitted as `mov r0, loc`
     /// unless already home, then `exit`).
@@ -372,6 +403,7 @@ impl SsaProgram {
                     SsaInsn::Const { .. }
                     | SsaInsn::FramePtr { .. }
                     | SsaInsn::EntryCtx { .. }
+                    | SsaInsn::EntryParam { .. }
                     | SsaInsn::LoadImm64 { .. }
                     | SsaInsn::Ja { .. } => {}
                     SsaInsn::Copy { src, .. } => out.push((pos, *src)),
@@ -384,7 +416,7 @@ impl SsaProgram {
                         out.push((pos, *base));
                         Self::push_operand(&mut out, pos, *src);
                     }
-                    SsaInsn::Call { args, .. } => {
+                    SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
                         for arg in args {
                             out.push((pos, *arg));
                         }
@@ -497,6 +529,23 @@ pub enum SsaError {
     #[error("lowered jump at pc {pc} exceeds the i16 slot range")]
     JumpTooFar {
         /// Lowered index of the offending jump.
+        pc: usize,
+    },
+    /// A remapped call target overflows the `u32` immediate range
+    /// (defense-in-depth: unreachable for programs that fit in memory,
+    /// since output positions track input length).
+    #[error("lowered call target at pc {pc} exceeds the u32 immediate range")]
+    CallTargetTooFar {
+        /// Lowered index of the offending call.
+        pc: usize,
+    },
+    /// Call site that is not a linked subprogram call: either not an
+    /// `Insn::Call`, a target outside the program, or a target that is
+    /// not a block head (linked callees always open a block — the
+    /// leader rule starts one after every `exit`).
+    #[error("call site at pc {pc} is not a linked subprogram call")]
+    BadCallSite {
+        /// Decoded index of the offending call.
         pc: usize,
     },
     /// A faulting load with a discarded (`r10`) destination: the load must

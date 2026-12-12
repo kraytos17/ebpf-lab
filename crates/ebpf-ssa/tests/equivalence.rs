@@ -98,9 +98,9 @@ fn same_outcome(a: &RunOutcome, b: &RunOutcome) -> bool {
 fn optimize_bytes(bytes: &[u8]) -> Option<Vec<ebpf_isa::Insn>> {
     let insns = ebpf_isa::decode_program(bytes).ok()?;
     let cfg = ebpf_cfg::build_cfg(&insns).ok()?;
-    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg).ok()?;
+    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[]).ok()?;
     ebpf_ssa::optimize(&mut prog);
-    let lowered = ebpf_ssa::lower(&prog).ok()?;
+    let (lowered, _) = ebpf_ssa::lower(&prog).ok()?;
     let bytes = ebpf_isa::encode_program(&lowered).ok()?;
     ebpf_isa::decode_program(&bytes).ok()
 }
@@ -163,6 +163,37 @@ fn map_fixtures_agree() {
     assert_eq!(Vm::new_with_maps(insns, test_maps()).unwrap().run(STEPS), Ok(0x1234));
 }
 
+/// Hand-built two-function program: main calls the leaf twice, the leaf
+/// spills its argument through the frame and returns it incremented.
+/// The first oracle case exercising the VM call-frame path through the
+/// optimizer — the baseline stages the original sidecar, the optimized
+/// run stages the renumbered one.
+#[test]
+fn subprogram_calls_agree() {
+    use ebpf_isa::insn::{AluOp, Insn, MemSize, Operand, Reg, Width};
+    let insns = vec![
+        Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(1), src: Operand::Imm(20) },
+        Insn::Call { func: 4 },
+        Insn::Call { func: 4 },
+        Insn::Exit,
+        Insn::Store { size: MemSize::Dw, base: Reg(10), offset: -8, src: Operand::Reg(Reg(1)) },
+        Insn::Load { size: MemSize::Dw, dst: Reg(0), base: Reg(10), offset: -8 },
+        Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(0), src: Operand::Imm(1) },
+        Insn::Exit,
+    ];
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    let mut baseline = Vm::new(insns.clone());
+    baseline.install_subprogram_calls(&[1, 2]);
+    let expected = baseline.run(STEPS);
+    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[1, 2]).unwrap();
+    ebpf_ssa::optimize(&mut prog);
+    let (lowered, sites) = ebpf_ssa::lower(&prog).expect("subprogram lowers");
+    let mut opt = Vm::new(lowered);
+    opt.install_subprogram_calls(&sites);
+    let actual = opt.run(STEPS);
+    assert!(same_outcome(&actual, &expected), "{actual:?} != {expected:?}");
+}
+
 #[test]
 fn xdp_fixtures_agree() {
     let packet = fixture("pkt_ipv4_tcp.pkt");
@@ -202,7 +233,7 @@ fn refusals_are_stable() {
     let insns = ebpf_isa::decode_program(&bytes).unwrap();
     let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
     assert_matches!(
-        ebpf_ssa::build_ssa(&insns, &cfg),
+        ebpf_ssa::build_ssa(&insns, &cfg, &[]),
         Err(ebpf_ssa::SsaError::IllegalInstruction { pc: 0 })
     );
 }
@@ -415,7 +446,7 @@ fn graceful_refusals_hold() {
     ];
     let insns = ebpf_isa::decode_program(&nested_reset).unwrap();
     let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
-    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg).unwrap();
+    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[]).unwrap();
     ebpf_ssa::optimize(&mut prog);
     assert!(ebpf_ssa::lower(&prog).is_err());
 }

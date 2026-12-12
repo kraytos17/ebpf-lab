@@ -36,7 +36,7 @@ fn main() {
         ebpf_ssa::optimize(&mut prog);
         acc = acc.wrapping_add(black_box(prog.len()));
 
-        let lowered = ebpf_ssa::lower(black_box(&prog)).expect("driver program lowers");
+        let (lowered, _) = ebpf_ssa::lower(black_box(&prog)).expect("driver program lowers");
         acc = acc.wrapping_add(black_box(lowered.len()));
     }
     println!("acc={acc}");

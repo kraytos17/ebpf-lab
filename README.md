@@ -4,7 +4,7 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-410-blue)](https://github.com/kraytos17/ebpf-lab)
+[![tests](https://img.shields.io/badge/tests-415-blue)](https://github.com/kraytos17/ebpf-lab)
 [![fixtures](https://img.shields.io/badge/fixtures-46-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
@@ -40,6 +40,7 @@ cargo build --workspace
 | `verify/xdp --max-loop-steps N` | Loop step budget, proven trips must fit (default 1000000) | `ebpf-lab verify --max-loop-steps 100000000 program.bin` |
 | `verify/run --maps M` | Map descriptors with initial values (JSON) | `ebpf-lab verify --maps maps.json program.bin` |
 | `verify/run/xdp --target-btf FILE` | Resolve CO-RE relocations using raw BTF (such as `/sys/kernel/btf/vmlinux`) or an ELF object's `.BTF` section | `ebpf-lab verify program.o --target-btf target.o` |
+| `verify/run/xdp --call-sites 2,7` | Restage linked subprogram calls for optimized flat output (linked objects carry their own) | `ebpf-lab run opt.bin --call-sites 2,7` |
 | `verify --packet P` / `--packet-len N` | Packet context for bound checks (file wins) | `ebpf-lab verify --packet pkt.bin program.bin` |
 | `xdp` | Verify then run an XDP program against a packet | `ebpf-lab xdp program.bin packet.bin` |
 | `xdp --trace` | Per-step trace with packet-field annotations | `ebpf-lab xdp --trace program.bin packet.bin` |
@@ -146,6 +147,7 @@ Highlights:
 | `reloc_map_lookup.o` | Clang-built XDP prog: map-fd reloc links via `--maps` names, exit 1 |
 | `rodata_lookup.o` | Clang-built XDP prog: const-table data reloc links at load, exit 30 |
 | `data_lookup.o` | Clang-built XDP prog (`-O0`): mutable-table `.data` reloc links at load, exit 33; `optimize` links it with no `--maps` |
+| `subprog_call.o` | Clang-built XDP prog: subprogram calls link, verify, run, and optimize (exit 83; optimized output restages via printed `--call-sites`) |
 | `reloc_btf.o` | Same probe with debug info: `inspect` shows the BTF block |
 | `core_local.o` / `core_target.o` | Clang-built CO-RE field offset relocation against a reordered target layout |
 | `writable_data.o` | Clang-built XDP prog: mutable-global store/load roundtrip through `.data`, exit 42 |

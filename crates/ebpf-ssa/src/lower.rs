@@ -41,19 +41,24 @@ use petgraph::visit::EdgeRef;
 use crate::alloc::{Allocation, Liveness, POOL, allocate};
 use crate::{SsaError, SsaInsn, SsaOperand, SsaProgram, SsaValue};
 
-/// Lower an SSA program to decoded instructions.
+/// Lower an SSA program to decoded instructions plus renumbered
+/// subprogram call sites.
 ///
 /// Runs allocation, layout, edge-splitting, emission, and slot resolution;
 /// the output decodes, verifies, and runs like the input (see the
-/// equivalence oracle).
+/// equivalence oracle). The returned sites are output positions of
+/// linked subprogram calls (empty for call-free programs); the VM
+/// stages them via `install_subprogram_calls`, and each emitted call's
+/// immediate already holds its remapped absolute target.
 ///
 /// # Errors
 ///
 /// Returns [`SsaError::OutOfRegisters`], [`SsaError::PhiCycle`],
-/// [`SsaError::CallArgCycle`], [`SsaError::JumpTooFar`], or
-/// [`SsaError::R10FaultingLoad`] when the program exceeds the current
-/// lowering limits (never a miscompile).
-pub fn lower(prog: &SsaProgram) -> Result<Vec<Insn>, SsaError> {
+/// [`SsaError::CallArgCycle`], [`SsaError::JumpTooFar`],
+/// [`SsaError::CallTargetTooFar`], or [`SsaError::R10FaultingLoad`]
+/// when the program exceeds the current lowering limits (never a
+/// miscompile).
+pub fn lower(prog: &SsaProgram) -> Result<(Vec<Insn>, Vec<usize>), SsaError> {
     let live = Liveness::compute(prog);
     let alloc = allocate(prog, &live)?;
     // Per-block successors and terminators are read from reachability,
@@ -121,10 +126,29 @@ impl BlockMeta {
     }
 
     /// BFS reachability from the entry over the cached successors.
+    /// Subprogram entries have no CFG incoming edges: seed direct
+    /// targets of calls in live blocks or layout drops callees whole.
     fn reachable(&self, prog: &SsaProgram) -> Vec<bool> {
         let blocks = prog.graph.node_count();
         let mut reachable = vec![false; blocks];
         let mut stack = vec![prog.entry];
+        for node in prog.graph.node_indices() {
+            if !prog.graph[node].live {
+                continue;
+            }
+            let bb = &prog.graph[node];
+            for insn in &prog.insns[bb.start..bb.end] {
+                // Seeds join the reachable set at push time: the BFS
+                // below only marks successors, and call targets have no
+                // incoming CFG edge to arrive through.
+                if let SsaInsn::SubCall { target, .. } = insn
+                    && !reachable[target.index()]
+                {
+                    reachable[target.index()] = true;
+                    stack.push(*target);
+                }
+            }
+        }
 
         reachable[prog.entry.index()] = true;
         while let Some(block) = stack.pop() {
@@ -286,6 +310,9 @@ struct Lower<'p> {
     /// First emitted index per block (`usize::MAX` when none yet),
     /// for slot-space fixups.
     emitted_at: Vec<usize>,
+    /// Emitted subprogram calls as `(output position, target block)`,
+    /// patched post-layout plus collected as the renumbered sidecar.
+    subcall_patches: Vec<(usize, NodeIndex)>,
     /// First emitted index per trampoline (same).
     tramp_at: Vec<usize>,
     /// Emitted instructions and jump fixups `(emitted idx, target)`.
@@ -328,6 +355,7 @@ impl<'p> Lower<'p> {
             tramps: Vec::new(),
             tramp_of: Vec::new(),
             emitted_at: vec![usize::MAX; blocks],
+            subcall_patches: Vec::new(),
             tramp_at: Vec::new(),
             out: Vec::new(),
             fixups: Vec::new(),
@@ -347,8 +375,10 @@ impl<'p> Lower<'p> {
         self.home_of(value).ok_or(SsaError::OutOfRegisters)
     }
 
-    /// Drive the whole lowering run.
-    fn emit_all(mut self) -> Result<Vec<Insn>, SsaError> {
+    /// Drive the whole lowering run, returning the instructions plus
+    /// the renumbered subprogram call sites (empty for call-free
+    /// programs) in output order.
+    fn emit_all(mut self) -> Result<(Vec<Insn>, Vec<usize>), SsaError> {
         self.collect_phi_moves()?;
         // Layout order is borrowed immutably while emitting mutates, so
         // snapshot the order first.
@@ -377,7 +407,34 @@ impl<'p> Lower<'p> {
             });
             self.fixups.push((idx, Target::Block(tramp.target)));
         }
-        self.resolve_fixups()
+        let sites = self.resolve_subcalls()?;
+        let out = self.resolve_fixups()?;
+        Ok((out, sites))
+    }
+
+    /// Patch subprogram call immediates to their remapped output indices
+    /// and collect the renumbered call sites in output order.
+    ///
+    /// Every target block is live and laid out (reachability seeds call
+    /// targets), so `emitted_at` always resolves — and it points at the
+    /// block's first emission, which is exactly where a call must land
+    /// even when leading body insns were eliminated. Anything else
+    /// fails closed.
+    fn resolve_subcalls(&mut self) -> Result<Vec<usize>, SsaError> {
+        let mut sites = Vec::with_capacity(self.subcall_patches.len());
+        for (pos, target) in mem::take(&mut self.subcall_patches) {
+            let at = self.emitted_at[target.index()];
+            if at == usize::MAX {
+                return Err(SsaError::CallTargetTooFar { pc: pos });
+            }
+            let func = u32::try_from(at).map_err(|_| SsaError::CallTargetTooFar { pc: pos })?;
+            match self.out.get_mut(pos) {
+                Some(Insn::Call { func: slot }) => *slot = func,
+                _ => return Err(SsaError::CallTargetTooFar { pc: pos }),
+            }
+            sites.push(pos);
+        }
+        Ok(sites)
     }
 
     /// Collect phi moves into predecessor ends or fresh trampolines.
@@ -502,6 +559,7 @@ impl<'p> Lower<'p> {
                 // Pseudos and control vanish or are handled elsewhere.
                 SsaInsn::FramePtr { .. }
                 | SsaInsn::EntryCtx { .. }
+                | SsaInsn::EntryParam { .. }
                 | SsaInsn::Br { .. }
                 | SsaInsn::Ja { .. }
                 | SsaInsn::Exit { .. } => {}
@@ -656,7 +714,7 @@ impl<'p> Lower<'p> {
         func: u32,
         args: [SsaValue; 5],
         pos: usize,
-    ) -> Result<(), SsaError> {
+    ) -> Result<usize, SsaError> {
         // Resolve arg homes first (immutable view, then mutate).
         let mut homes = [Reg(1); 5];
         for (i, arg) in args.iter().enumerate() {
@@ -674,12 +732,14 @@ impl<'p> Lower<'p> {
         }
         // Endangered destinations hold versions live strictly past this
         // call: save each to a free home (never `r0`, which the call
-        // overwrites; never a shuffle source, a live home, or an
-        // earlier temp) and restore it after the call. The shuffle
-        // destinations hold dead arguments by then, so the restores
-        // clobber nothing live — and every later lookup, on every path,
-        // keeps working with allocation homes (no remap table). No free
-        // home means refusing the call (graceful, not a miscompile).
+        // overwrites; never a shuffle endpoint — a temp that is also a
+        // later shuffle destination would be clobbered before the
+        // restore reads it; never a live home or an earlier temp) and
+        // restore it after the call. The shuffle destinations hold dead
+        // arguments by then, so the restores clobber nothing live — and
+        // every later lookup, on every path, keeps working with
+        // allocation homes (no remap table). No free home means refusing
+        // the call (graceful, not a miscompile).
         let live_homes = self.live_homes_at(pos);
         let src_homes: Vec<Reg> = shuffle
             .iter()
@@ -689,6 +749,11 @@ impl<'p> Lower<'p> {
             })
             .collect();
 
+        // The result home is dead until the call writes it: a temp there
+        // would be overwritten by the result move before its restore
+        // reads it back, so it is excluded like the other live homes.
+        let result_home = self.home_of(dst);
+
         let mut saves: Vec<(Reg, Reg)> = Vec::new();
         for placed in &shuffle {
             if live_homes.contains(&placed.dst) {
@@ -696,6 +761,8 @@ impl<'p> Lower<'p> {
                     *temp != Reg(0)
                         && !live_homes.contains(temp)
                         && !src_homes.contains(temp)
+                        && !dst_homes.contains(temp)
+                        && Some(*temp) != result_home
                         && !saves.iter().any(|&(_, t)| t == *temp)
                 });
 
@@ -715,6 +782,7 @@ impl<'p> Lower<'p> {
             self.emit_move(placed);
         }
 
+        let call_pos = self.out.len();
         self.out.push(Insn::Call { func });
         // The result lands in physical `r0`; relocate when homed
         // elsewhere (unhomed results are unobserved — nothing to do).
@@ -739,17 +807,19 @@ impl<'p> Lower<'p> {
                 src: Operand::Reg(*temp),
             });
         }
-        Ok(())
+        Ok(call_pos)
     }
 
-    /// Homes holding a version live at SSA position `pos`: versions with
-    /// `start <= pos < end` by allocation home (saves restore values to
-    /// these homes, so they stay current across calls). Shuffle sources
-    /// are excluded by the caller (they are read, not clobbered).
+    /// Homes holding a version live strictly before SSA position `pos`:
+    /// versions with `start < pos < end` by allocation home. Strictness
+    /// matters at calls: the call's own result version starts at `pos`
+    /// but holds nothing yet, so saving its home would preserve garbage
+    /// and the later restore would clobber the actual result. Shuffle
+    /// sources are excluded by the caller (they are read, not clobbered).
     fn live_homes_at(&self, pos: usize) -> Vec<Reg> {
         let mut out = Vec::new();
         for (id, &(start, end)) in self.ranges.iter().enumerate() {
-            if start <= pos
+            if start < pos
                 && pos < end
                 && let Some(home) =
                     u32::try_from(id).ok().and_then(|n| self.alloc.home(SsaValue(n)))
@@ -936,6 +1006,7 @@ impl<'p> Lower<'p> {
                 SsaInsn::Load { .. }
                 | SsaInsn::Store { .. }
                 | SsaInsn::Call { .. }
+                | SsaInsn::SubCall { .. }
                 | SsaInsn::Br { .. }
                 | SsaInsn::Ja { .. }
                 | SsaInsn::Exit { .. } => return true,
@@ -943,7 +1014,10 @@ impl<'p> Lower<'p> {
                 // nothing themselves; a block made only of them still
                 // emits its synthesized control op (possibly a fall-off
                 // jump), so the tail below is `true`, not `false`.
-                SsaInsn::Phi { .. } | SsaInsn::FramePtr { .. } | SsaInsn::EntryCtx { .. } => {}
+                SsaInsn::Phi { .. }
+                | SsaInsn::FramePtr { .. }
+                | SsaInsn::EntryCtx { .. }
+                | SsaInsn::EntryParam { .. } => {}
             }
         }
         true
@@ -1087,12 +1161,92 @@ mod tests {
         let bytes: Vec<u8> = words.iter().flatten().copied().collect();
         let insns = decode_program(&bytes).expect("test bytes decode");
         let cfg = ebpf_cfg::build_cfg(&insns).expect("test cfg builds");
-        let prog = crate::build_ssa(&insns, &cfg).expect("test ssa builds");
-        lower(&prog).expect("test lowers")
+        let prog = crate::build_ssa(&insns, &cfg, &[]).expect("test ssa builds");
+        lower(&prog).expect("test lowers").0
+    }
+
+    /// Subprogram calls survive optimization and lower to linked calls
+    /// with a renumbered sidecar: each immediate is remapped onto the
+    /// leaf's first live instruction, and both runs agree.
+    #[test]
+    fn subcall_lower_remaps_and_collects() {
+        use ebpf_vm::Vm;
+        let words = [
+            w(0xb7, 1, 0, 0, 20),
+            w(0x85, 0, 0, 0, 4),
+            w(0x85, 0, 0, 0, 4),
+            w(0x95, 0, 0, 0, 0),
+            w(0x7b, 10, 1, -8, 0),
+            w(0x79, 0, 10, -8, 0),
+            w(0x07, 0, 0, 0, 1),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test bytes decode");
+        let cfg = ebpf_cfg::build_cfg(&insns).expect("test cfg builds");
+        let mut prog = crate::build_ssa(&insns, &cfg, &[1, 2]).expect("test ssa builds");
+        crate::opt::optimize(&mut prog);
+        let (out, sites) = lower(&prog).expect("test lowers");
+        assert_eq!(sites.len(), 2);
+        // Both sites emit linked calls landing on the same leaf
+        // instruction inside the output.
+        let mut targets = Vec::new();
+        for &pos in &sites {
+            match out[pos] {
+                Insn::Call { func } => {
+                    let target = usize::try_from(func).expect("test target fits");
+                    assert!(target < out.len(), "site {pos} escapes: {target}");
+                    targets.push(target);
+                }
+                ref other => panic!("site {pos} is not a call: {other:?}"),
+            }
+        }
+        assert_eq!(targets[0], targets[1]);
+        // Frame-backed leaf runs identically through the optimizer.
+        let mut base = Vm::new(insns);
+        base.install_subprogram_calls(&[1, 2]);
+        let expected = base.run(10_000);
+        let mut opt = Vm::new(out);
+        opt.install_subprogram_calls(&sites);
+        assert_eq!(opt.run(10_000), expected);
+    }
+
+    /// Chained results (`b = f(a)`): the first call's result feeds the
+    /// second call, so its home must survive the second call's
+    /// save/restore traffic.
+    #[test]
+    fn subcall_chained_result_survives() {
+        use ebpf_vm::Vm;
+        let words = [
+            w(0xb7, 1, 0, 0, 20),
+            w(0x85, 0, 0, 0, 5),
+            // `mov64 r1, r0` is a register move (`0xbf`), not an
+            // immediate one: the first call's result feeds the second.
+            w(0xbf, 1, 0, 0, 0),
+            w(0x85, 0, 0, 0, 5),
+            w(0x95, 0, 0, 0, 0),
+            w(0x7b, 10, 1, -8, 0),
+            w(0x79, 0, 10, -8, 0),
+            w(0x07, 0, 0, 0, 1),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test bytes decode");
+        let cfg = ebpf_cfg::build_cfg(&insns).expect("test cfg builds");
+        let mut prog = crate::build_ssa(&insns, &cfg, &[1, 3]).expect("test ssa builds");
+        crate::opt::optimize(&mut prog);
+        let (out, sites) = lower(&prog).expect("test lowers");
+        assert_eq!(sites.len(), 2);
+        // The leaf increments: `leaf(20) = 21`, then `leaf(21) = 22`.
+        let mut base = Vm::new(insns);
+        base.install_subprogram_calls(&[1, 3]);
+        assert_eq!(base.run(10_000), Ok(22));
+        let mut opt = Vm::new(out);
+        opt.install_subprogram_calls(&sites);
+        assert_eq!(opt.run(10_000), Ok(22));
     }
 
     /// Lowering-only equivalence: same exit code or same fault (fault
-    /// PCs may renumber — that comparison lives in the Phase 6 oracle;
     /// here exit codes must match exactly and faults must match by
     /// variant with identical payloads modulo pc).
     fn assert_same_run(words: &[[u8; 8]]) {
@@ -1257,7 +1411,7 @@ mod tests {
         let bytes: Vec<u8> = words.iter().flatten().copied().collect();
         let insns = decode_program(&bytes).unwrap();
         let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
-        let prog = crate::build_ssa(&insns, &cfg).unwrap();
+        let prog = crate::build_ssa(&insns, &cfg, &[]).unwrap();
         let ranges = crate::alloc::live_ranges(&prog);
         let cyclic = crate::alloc::cyclic_blocks(&prog);
         // Flat position → containing block.

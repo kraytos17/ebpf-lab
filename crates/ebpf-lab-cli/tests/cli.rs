@@ -590,19 +590,31 @@ fn recursive_subprogram_rejects_verification() {
 }
 
 #[test]
-fn optimize_refuses_subprogram_calls() {
-    let output = temp_out("subprogram-refusal");
+fn optimize_subprogram_calls_roundtrip() {
+    // `subprog_call.o` optimizes with a renumbered sidecar: the printed
+    // call sites restage the flat output for both execution and
+    // verification.
+    let output = temp_out("subprogram-links");
     let result = run_ok(&[
         "optimize",
         &fixture("subprog_call.o").to_string_lossy(),
         "-o",
         &output.to_string_lossy(),
     ]);
-    assert!(
-        result.contains("cannot optimize: program contains subprogram calls (not yet supported)"),
-        "output: {result}"
-    );
-    assert!(!output.exists(), "refused optimization must not write output");
+    assert!(result.contains("optimized: "), "output: {result}");
+    let sites = result
+        .lines()
+        .find_map(|line| line.strip_prefix("subprogram calls at: "))
+        .unwrap_or_else(|| panic!("missing sidecar line: {result}"));
+    let out = run_ok(&["run", &output.to_string_lossy(), "--call-sites", sites]);
+    assert!(out.contains("exit: 83"), "out: {out}");
+    let out = run_ok(&["verify", &output.to_string_lossy(), "--call-sites", sites]);
+    assert!(out.contains("verified: "), "out: {out}");
+    // Bad flag values reject loudly: non-numeric and out-of-range.
+    let out = run_ok(&["run", &output.to_string_lossy(), "--call-sites", "bogus"]);
+    assert!(out.contains("error: "), "out: {out}");
+    let out = run_ok(&["run", &output.to_string_lossy(), "--call-sites", "999"]);
+    assert!(out.contains("error: "), "out: {out}");
 }
 
 #[test]

@@ -30,6 +30,14 @@ use petgraph::visit::EdgeRef;
 
 use crate::{SsaBlock, SsaError, SsaInsn, SsaOperand, SsaProgram, SsaValue};
 
+/// Block containing `pc`, plus whether `pc` opens it.
+fn block_at(cfg: &Cfg, pc: usize) -> Option<(NodeIndex, bool)> {
+    cfg.graph.node_indices().find_map(|node| {
+        let bb = &cfg.graph[node];
+        (bb.start.0 <= pc && pc < bb.end.0).then_some((node, bb.start.0 == pc))
+    })
+}
+
 /// Build SSA over decoded instructions and their CFG.
 ///
 /// Entry versions: `r10` is a [`SsaInsn::FramePtr`] pseudo, `r1` an
@@ -38,16 +46,44 @@ use crate::{SsaBlock, SsaError, SsaInsn, SsaOperand, SsaProgram, SsaValue};
 /// Writes to `r10` drop the definition entirely (the VM ignores them
 /// too), so `mov-to-r10` shapes construct cleanly.
 ///
+/// `call_sites` holds the decoded indices of linked subprogram calls
+/// (empty for plain programs); each must index an `Insn::Call` whose
+/// target opens a block (see [`SsaError::BadCallSite`]). Callee bodies
+/// are filled with unknown [`SsaInsn::EntryParam`] inputs, so they
+/// optimize parametrically over all callers.
+///
 /// # Errors
 ///
-/// Returns [`SsaError::IllegalInstruction`] on decoder-`Unknown` input
-/// or [`SsaError::EmptyProgram`] for empty input.
-pub fn build_ssa(insns: &[Insn], cfg: &Cfg) -> Result<SsaProgram, SsaError> {
+/// Returns [`SsaError::IllegalInstruction`] on decoder-`Unknown` input,
+/// [`SsaError::EmptyProgram`] for empty input, or
+/// [`SsaError::BadCallSite`] for a misplaced call site.
+pub fn build_ssa(insns: &[Insn], cfg: &Cfg, call_sites: &[usize]) -> Result<SsaProgram, SsaError> {
     if insns.is_empty() {
         return Err(SsaError::EmptyProgram);
     }
 
-    let mut builder = Builder::new(insns, cfg);
+    // Validate call sites up front: each must index an `Insn::Call`
+    // whose target opens a block. Linked callees always do (the leader
+    // rule starts a block after every `exit`); anything else fails
+    // closed here rather than miscompiling downstream.
+    let mut call_targets = Vec::with_capacity(call_sites.len());
+    for &site in call_sites {
+        let target = match insns.get(site) {
+            Some(Insn::Call { func }) => usize::try_from(*func).ok(),
+            _ => None,
+        };
+        let entry = target
+            .filter(|&t| t < insns.len())
+            .and_then(|t| block_at(cfg, t))
+            .filter(|&(_, head)| head)
+            .map(|(node, _)| node);
+        match entry {
+            Some(entry) => call_targets.push((site, entry)),
+            None => return Err(SsaError::BadCallSite { pc: site }),
+        }
+    }
+
+    let mut builder = Builder::new(insns, cfg, call_targets);
     builder.prelude();
     for &node in cfg.rpo() {
         builder.live[node.index()] = true;
@@ -61,6 +97,33 @@ pub fn build_ssa(insns: &[Insn], cfg: &Cfg) -> Result<SsaProgram, SsaError> {
         builder.fill(node)?;
         builder.filled[node.index()] = true;
         builder.seal(node);
+    }
+    // Callee entries are not CFG-reachable (calls lower to fallthrough,
+    // never edges): fill each target's block and its forward-reachable
+    // unfilled subgraph in site order. Blocks fill once, so call-graph
+    // cycles cannot hang the filler; `repair` below covers both passes.
+    for entry in builder.callee_entries() {
+        let mut stack = vec![entry];
+        while let Some(node) = stack.pop() {
+            if builder.filled[node.index()] {
+                continue;
+            }
+
+            builder.live[node.index()] = true;
+            // Callee entries have no CFG predecessors (call sites are
+            // not edges): seal up front like the program entry; inner
+            // blocks use the standard gate.
+            if node == entry || builder.all_preds_sealed(node) {
+                builder.sealed[node.index()] = true;
+            }
+            if node == entry {
+                builder.callee_prelude(node);
+            }
+            builder.fill(node)?;
+            builder.filled[node.index()] = true;
+            builder.seal(node);
+            stack.extend(builder.cfg.graph.neighbors_directed(node, Direction::Outgoing));
+        }
     }
 
     builder.repair();
@@ -80,6 +143,8 @@ const fn is_bad_end(op: AluOp, src: Operand) -> bool {
 struct Builder<'a> {
     insns: &'a [Insn],
     cfg: &'a Cfg,
+    /// Validated `(call site, callee entry)` pairs in site order.
+    call_targets: Vec<(usize, NodeIndex)>,
     /// Current version per register, per block (indexed by node index).
     cur: Vec<[Option<SsaValue>; 11]>,
     /// Sealed blocks (see the module docs).
@@ -137,7 +202,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(insns: &'a [Insn], cfg: &'a Cfg) -> Self {
+    fn new(insns: &'a [Insn], cfg: &'a Cfg, call_targets: Vec<(usize, NodeIndex)>) -> Self {
         let blocks = cfg.graph.node_count();
         // Any incoming edge on the entry is a backedge (see
         // `entry_loop`): the entry has no forward predecessors.
@@ -146,6 +211,7 @@ impl<'a> Builder<'a> {
         Self {
             insns,
             cfg,
+            call_targets,
             cur: vec![[None; 11]; blocks],
             sealed: vec![false; blocks],
             filled: vec![false; blocks],
@@ -235,6 +301,28 @@ impl<'a> Builder<'a> {
     /// Whether every predecessor of `node` is sealed (vacuous for entry).
     fn all_preds_sealed(&self, node: NodeIndex) -> bool {
         self.cfg.graph.neighbors_directed(node, Direction::Incoming).all(|p| self.sealed[p.index()])
+    }
+
+    /// Entry blocks of the validated call targets, in site order.
+    fn callee_entries(&self) -> Vec<NodeIndex> {
+        self.call_targets.iter().map(|&(_, entry)| entry).collect()
+    }
+
+    /// Seed a callee entry with unknown inputs: fresh versions for
+    /// `r0`–`r9` defined by pinned [`SsaInsn::EntryParam`] pseudos
+    /// (lowering emits nothing — the values arrive in their homes per
+    /// the call shuffle), sharing the main prelude's frame version for
+    /// `r10`. Parameters stay opaque (never constant-folded), so the
+    /// callee optimizes parametrically over all callers.
+    fn callee_prelude(&mut self, entry: NodeIndex) {
+        for r in 0..10u8 {
+            if let Ok(reg) = Reg::new(r) {
+                let value = self.fresh();
+                self.emit_head(entry, SsaInsn::EntryParam { dst: value, reg });
+                self.cur[entry.index()][reg.index()] = Some(value);
+            }
+        }
+        self.cur[entry.index()][10] = Some(self.entry_env[10]);
     }
 
     /// Read a register's current version in `block`.
@@ -501,7 +589,13 @@ impl<'a> Builder<'a> {
                         self.read(block, Reg(4)),
                         self.read(block, Reg(5)),
                     ];
-                    self.define(block, Reg(0), |v| SsaInsn::Call { dst: v, func, args });
+                    if let Some(&(_, target)) =
+                        self.call_targets.iter().find(|(site, _)| *site == pc)
+                    {
+                        self.define(block, Reg(0), |v| SsaInsn::SubCall { dst: v, target, args });
+                    } else {
+                        self.define(block, Reg(0), |v| SsaInsn::Call { dst: v, func, args });
+                    }
                 }
                 Insn::Exit => {
                     let r0 = self.read(block, Reg(0));
@@ -615,7 +709,7 @@ mod tests {
         let flat: Vec<u8> = bytes.to_vec();
         let insns = decode(&flat);
         let cfg = ebpf_cfg::build_cfg(&insns).expect("test cfg builds");
-        build_ssa(&insns, &cfg).expect("test ssa builds")
+        build_ssa(&insns, &cfg, &[]).expect("test ssa builds")
     }
 
     /// Every version referenced anywhere resolves to its definition.
@@ -626,6 +720,7 @@ mod tests {
                 SsaInsn::Const { .. }
                 | SsaInsn::FramePtr { .. }
                 | SsaInsn::EntryCtx { .. }
+                | SsaInsn::EntryParam { .. }
                 | SsaInsn::Ja { .. }
                 | SsaInsn::LoadImm64 { .. } => {}
                 SsaInsn::Copy { src: v, .. } => used.push(*v),
@@ -638,7 +733,7 @@ mod tests {
                     used.push(*base);
                     used.extend(operand_value(*src));
                 }
-                SsaInsn::Call { args, .. } => used.extend(*args),
+                SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => used.extend(*args),
                 SsaInsn::Phi { dst: _, inputs } => used.extend(inputs.iter().map(|&(_, v)| v)),
                 SsaInsn::Exit { r0 } => used.push(*r0),
             }
@@ -848,6 +943,6 @@ mod tests {
     fn empty_refused() {
         let insns = decode(&w(0x95, 0, 0, 0, 0));
         let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
-        assert_matches!(build_ssa(&[], &cfg), Err(SsaError::EmptyProgram));
+        assert_matches!(build_ssa(&[], &cfg, &[]), Err(SsaError::EmptyProgram));
     }
 }

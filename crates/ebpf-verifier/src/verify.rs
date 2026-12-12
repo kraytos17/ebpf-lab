@@ -899,7 +899,7 @@ fn verify_subprogram_call(
 
     caller.regs[0] = exit.regs[0].clone();
     for ty in caller.regs.iter_mut().take(6).skip(1) {
-        *ty = RegType::NotInit;
+        *ty = RegType::Scalar(Range::Top);
     }
 
     caller.regs[10] = RegType::StackPtr { offset: 0 };

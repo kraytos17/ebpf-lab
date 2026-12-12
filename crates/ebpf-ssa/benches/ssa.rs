@@ -51,7 +51,7 @@ fn bench_ssa(c: &mut Criterion) {
     let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
     group.bench_function("xdp_ethertype/opt", |b| {
         b.iter_batched(
-            || ebpf_ssa::build_ssa(&insns, &cfg).expect("ssa builds"),
+            || ebpf_ssa::build_ssa(&insns, &cfg, &[]).expect("ssa builds"),
             |mut prog| {
                 ebpf_ssa::optimize(&mut prog);
                 black_box(prog);
@@ -65,8 +65,8 @@ fn bench_ssa(c: &mut Criterion) {
     let cfg = ebpf_cfg::build_cfg(&insns).expect("cfg builds");
     group.bench_function("wide_250/lower", |b| {
         b.iter_batched(
-            || ebpf_ssa::build_ssa(&insns, &cfg).expect("ssa builds"),
-            |prog| black_box(ebpf_ssa::lower(black_box(&prog))),
+            || ebpf_ssa::build_ssa(&insns, &cfg, &[]).expect("ssa builds"),
+            |prog| black_box(ebpf_ssa::lower(black_box(&prog)).map(|(insns, _)| insns)),
             BatchSize::SmallInput,
         );
     });

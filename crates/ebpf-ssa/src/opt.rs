@@ -296,7 +296,7 @@ fn rewrite_uses(insn: &mut SsaInsn, from: SsaValue, to: SsaValue) -> bool {
             changed |= operand(src, from, to);
             changed
         }
-        SsaInsn::Call { args, .. } => {
+        SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
             let mut changed = false;
             for arg in args.iter_mut() {
                 if *arg == from {
@@ -338,6 +338,7 @@ fn rewrite_uses(insn: &mut SsaInsn, from: SsaValue, to: SsaValue) -> bool {
         SsaInsn::Const { .. }
         | SsaInsn::FramePtr { .. }
         | SsaInsn::EntryCtx { .. }
+        | SsaInsn::EntryParam { .. }
         | SsaInsn::LoadImm64 { .. }
         | SsaInsn::Ja { .. } => false,
     }
@@ -364,6 +365,7 @@ fn dead_code_eliminate(prog: &mut SsaProgram) -> bool {
                 SsaInsn::Load { .. }
                     | SsaInsn::Store { .. }
                     | SsaInsn::Call { .. }
+                    | SsaInsn::SubCall { .. }
                     | SsaInsn::Br { .. }
                     | SsaInsn::Ja { .. }
                     | SsaInsn::Exit { .. }
@@ -473,6 +475,7 @@ fn for_each_use(insn: &SsaInsn, mut f: impl FnMut(SsaValue)) {
         SsaInsn::Const { .. }
         | SsaInsn::FramePtr { .. }
         | SsaInsn::EntryCtx { .. }
+        | SsaInsn::EntryParam { .. }
         | SsaInsn::LoadImm64 { .. }
         | SsaInsn::Ja { .. } => {}
         SsaInsn::Copy { src, .. } => value(src),
@@ -485,7 +488,7 @@ fn for_each_use(insn: &SsaInsn, mut f: impl FnMut(SsaValue)) {
             value(base);
             operand(*src);
         }
-        SsaInsn::Call { args, .. } => {
+        SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
             for arg in args {
                 value(arg);
             }
@@ -512,11 +515,30 @@ fn def_index(prog: &SsaProgram, value: SsaValue) -> Option<usize> {
 /// Drop blocks unreachable from the entry (BFS over live successors —
 /// strictly narrower than construction's RPO set exactly where
 /// never-taken `Call`/`Exit` edges dangle), prune dead-predecessor phi
-/// inputs in survivors, and refresh the def table.
+/// inputs in survivors, and refresh the def table. Subprogram entries
+/// have no CFG incoming edges: seed direct targets of calls in live
+/// blocks or the sweep drops callees whole.
 fn unreachable_block_eliminate(prog: &mut SsaProgram) -> bool {
     let blocks = prog.graph.node_count();
     let mut reachable = vec![false; blocks];
     let mut stack = vec![prog.entry];
+    for node in prog.graph.node_indices() {
+        if !prog.graph[node].live {
+            continue;
+        }
+        let bb = &prog.graph[node];
+        for insn in &prog.insns[bb.start..bb.end] {
+            // Seeds join the reachable set at push time: the BFS below
+            // only marks *successors*, and call targets have no incoming
+            // CFG edge to arrive through.
+            if let SsaInsn::SubCall { target, .. } = insn
+                && !reachable[target.index()]
+            {
+                reachable[target.index()] = true;
+                stack.push(*target);
+            }
+        }
+    }
 
     reachable[prog.entry.index()] = true;
     while let Some(block) = stack.pop() {
@@ -580,7 +602,7 @@ mod tests {
         let bytes: Vec<u8> = words.iter().flatten().copied().collect();
         let insns = decode_program(&bytes).unwrap();
         let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
-        crate::build_ssa(&insns, &cfg).unwrap()
+        crate::build_ssa(&insns, &cfg, &[]).unwrap()
     }
 
     fn phis(prog: &SsaProgram) -> usize {

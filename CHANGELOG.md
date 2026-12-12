@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-ssa`: optimize linked subprogram programs (`SubCall` IR,
+  callee fill with unknown entry parameters, DCE/lower call-target
+  seeding, remapped sidecar from `lower`); `optimize` prints
+  `subprogram calls at: …`, and `run`/`verify`/`xdp` restage flat
+  output via `--call-sites`.
 - `ebpf-elf`: capture `.bss` (zero-filled from the header size),
   split writable `.data`/`.bss` from read-only `.rodata`, and normalize
   variable-named data relocations to their section (folding `st_value`
@@ -32,10 +37,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   return-value propagation, callee-saved register checks, recursion and
   cross-boundary jump diagnostics; reject cross-frame stack pointers and
   conservatively reject calls inside loops.
-- CLI: thread linked call sites through `verify`, `run`, and `xdp`; refuse
-  `optimize` on subprogram programs before SSA construction.
 - Fixtures: add clang-built `subprog_call.o` and `subprog_recursive.o` with
-  link, verify/run, recursion, and CLI optimization-refusal pins.
+  link, verify/run, recursion, and CLI optimization pins.
 
 ### Changed
 
@@ -50,6 +53,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Dependencies: bump `serde_json` to 1.0.157 for RUSTSEC-2026-0649,
   RUSTSEC-2026-0650, and RUSTSEC-2026-0659 (`cargo deny check`
   advisories green).
+- `ebpf-ssa`: exclude shuffle destinations from call save temporaries;
+  a temp colliding with a later shuffle write destroyed the saved
+  value before its restore read it.
+- `ebpf-ssa`: track call liveness strictly before the call position;
+  the call's own result version no longer triggers a spurious
+  save/restore of its not-yet-written home.
+- `ebpf-verifier`: scrub caller-saved registers to `Top` (not
+  `NotInit`) across subprogram calls; optimized code reuses argument
+  homes after calls, and reads there must stay accepted.
 
 ## [0.12.0] - 2026-12-12
 

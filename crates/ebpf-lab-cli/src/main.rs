@@ -92,6 +92,12 @@ enum Command {
         /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
         #[arg(long)]
         target_btf: Option<PathBuf>,
+        /// Decoded indices of linked subprogram calls, comma-separated
+        /// (e.g. `--call-sites 2,7`): for optimized flat output, which
+        /// carries no ELF relocations. Linked objects already carry
+        /// their sites; both sources merge.
+        #[arg(long)]
+        call_sites: Option<String>,
     },
     /// Verify the program statically (interval analysis, widening for loops).
     ///
@@ -122,6 +128,10 @@ enum Command {
         /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
         #[arg(long)]
         target_btf: Option<PathBuf>,
+        /// Decoded indices of linked subprogram calls, comma-separated
+        /// (for optimized flat output; merges with linked sites).
+        #[arg(long)]
+        call_sites: Option<String>,
         /// Path to a raw packet file (its length is the packet context).
         #[arg(long)]
         packet: Option<PathBuf>,
@@ -149,6 +159,10 @@ enum Command {
         /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
         #[arg(long)]
         target_btf: Option<PathBuf>,
+        /// Decoded indices of linked subprogram calls, comma-separated
+        /// (for optimized flat output; merges with linked sites).
+        #[arg(long)]
+        call_sites: Option<String>,
         /// Widening threshold for the pre-run verification (bounds the
         /// analysis, not the program).
         #[arg(long, default_value_t = 16)]
@@ -187,6 +201,7 @@ struct ProgramInput {
 struct LinkOptions<'a> {
     maps: Option<&'a PathBuf>,
     target_btf: Option<&'a PathBuf>,
+    call_sites: Option<&'a str>,
 }
 
 /// Load map descriptors from a `--maps` JSON file.
@@ -490,10 +505,17 @@ fn cmd_verify(
         // metadata, not the flags); empty means unstaged (`None`).
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
+        let call_sites = match merge_call_sites(prog, link.call_sites) {
+            Ok(sites) => sites,
+            Err(e) => {
+                println!("error: {e:#}");
+                continue;
+            }
+        };
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
-            call_sites: prog.call_sites.clone(),
+            call_sites,
             ..base_config.clone()
         };
 
@@ -546,7 +568,13 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
         // carries no data sections).
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
-        let call_sites = prog.call_sites.clone();
+        let call_sites = match merge_call_sites(&prog, link.call_sites) {
+            Ok(sites) => sites,
+            Err(e) => {
+                println!("error: {e:#}");
+                continue;
+            }
+        };
         let mut vm = if stores.is_empty() {
             ebpf_vm::Vm::new(prog.insns)
         } else {
@@ -634,10 +662,17 @@ fn cmd_xdp(
     for prog in load_decoded_with_maps(path, &config.maps, link.target_btf)? {
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
+        let call_sites = match merge_call_sites(&prog, link.call_sites) {
+            Ok(sites) => sites,
+            Err(e) => {
+                println!("error: {e:#}");
+                continue;
+            }
+        };
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
-            call_sites: prog.call_sites.clone(),
+            call_sites: call_sites.clone(),
             ..config.clone()
         };
 
@@ -650,7 +685,6 @@ fn cmd_xdp(
 
         // Verified: stage the packet and step manually so `--trace` can
         // annotate packet loads with decoded header fields.
-        let call_sites = prog.call_sites.clone();
         let mut vm = if stores.iter().all(Option::is_none) {
             ebpf_vm::Vm::new(prog.insns)
         } else {
@@ -748,26 +782,22 @@ fn cmd_optimize(path: &Path, output: &Path) -> anyhow::Result<()> {
     };
     // Analysis refusals print like `verify`'s rejections and exit
     // zero; only IO failures are fatal.
-    if !prog.call_sites.is_empty() {
-        println!("error: cannot optimize: program contains subprogram calls (not yet supported)");
-        return Ok(());
-    }
-    let outcome = (|| -> anyhow::Result<(usize, Vec<u8>)> {
+    let outcome = (|| -> anyhow::Result<(usize, Vec<u8>, Vec<usize>)> {
         let cfg = ebpf_cfg::build_cfg(&prog.insns)
             .with_context(|| format!("building CFG for `{}`", prog.meta.name))?;
-        let mut ssa = ebpf_ssa::build_ssa(&prog.insns, &cfg)
+        let mut ssa = ebpf_ssa::build_ssa(&prog.insns, &cfg, &prog.call_sites)
             .with_context(|| format!("building SSA for `{}`", prog.meta.name))?;
 
         ebpf_ssa::optimize(&mut ssa);
-        let lowered =
+        let (lowered, sites) =
             ebpf_ssa::lower(&ssa).with_context(|| format!("lowering `{}`", prog.meta.name))?;
         let bytes = ebpf_isa::encode_program(&lowered)
             .with_context(|| format!("encoding `{}`", prog.meta.name))?;
-        Ok((lowered.len(), bytes))
+        Ok((lowered.len(), bytes, sites))
     })();
 
     match outcome {
-        Ok((new_len, bytes)) => {
+        Ok((new_len, bytes, sites)) => {
             fs::write(output, &bytes)
                 .with_context(|| format!("writing optimized output `{}`", output.display()))?;
             println!("optimized: {} -> {} instructions", prog.insns.len(), new_len);
@@ -798,10 +828,14 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect { input } => cmd_inspect(&input.path),
         Command::Disasm { input } => cmd_disasm(&input.path),
         Command::Cfg { input, dot } => cmd_cfg(&input.path, *dot),
-        Command::Run { input, trace, maps, target_btf } => cmd_run(
+        Command::Run { input, trace, maps, target_btf, call_sites } => cmd_run(
             &input.path,
             *trace,
-            LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
+            LinkOptions {
+                maps: maps.as_ref(),
+                target_btf: target_btf.as_ref(),
+                call_sites: call_sites.as_deref(),
+            },
         ),
         Command::Verify {
             input,
@@ -810,6 +844,7 @@ fn main() -> anyhow::Result<()> {
             max_loop_steps,
             maps,
             target_btf,
+            call_sites,
             packet,
             packet_len,
         } => cmd_verify(
@@ -817,7 +852,11 @@ fn main() -> anyhow::Result<()> {
             *trace,
             *max_iterations,
             *max_loop_steps,
-            LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
+            LinkOptions {
+                maps: maps.as_ref(),
+                target_btf: target_btf.as_ref(),
+                call_sites: call_sites.as_deref(),
+            },
             packet.as_ref(),
             *packet_len,
         ),
