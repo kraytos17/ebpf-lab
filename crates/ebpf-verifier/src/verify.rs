@@ -544,6 +544,11 @@ fn verify_core(
     };
 
     let owners = subprogram_owners(&linked_cfg, &entries);
+    // Per-entry invocation costs for loop-call composition (see
+    // `bound.rs`): nested callee enforcement completes inside the
+    // transfer before the caller's runs, so every body call site
+    // hits this table; a miss fails closed as `UnboundedLoop`.
+    let mut costs = Vec::new();
     verify_from(
         insns,
         &linked_cfg,
@@ -554,6 +559,7 @@ fn verify_core(
         &mut Vec::new(),
         &entries,
         &owners,
+        &mut costs,
     )
     .map(|(verified, _)| verified)
 }
@@ -595,6 +601,7 @@ fn verify_from(
     active_entries: &mut Vec<usize>,
     entries: &[usize],
     owners: &[usize],
+    costs: &mut Vec<(usize, u64)>,
 ) -> Result<(VerifiedProgram, Option<VerifierState>), VerifyError> {
     let helpers = HelperSignatureRegistry::built_in();
     // The trace's disassembly is derived here from the same `Insn` stream
@@ -707,6 +714,7 @@ fn verify_from(
                     active_entries,
                     entries,
                     owners,
+                    costs,
                 )?;
             } else {
                 check_and_transfer(pc, insn, &mut current, helpers)?;
@@ -791,16 +799,22 @@ fn verify_from(
     // Iteration bounds now that the fixed point holds: every natural
     // loop needs a proven trip count fitting the configured budget (see
     // `bound.rs` and the module-level bounded-loop contract). Acyclic
-    // programs skip this inside `enforce_loop_bounds`.
-    crate::bound::ensure_calls_outside_loops(cfg, &config.call_sites, entry_pc, owners)?;
-    crate::bound::enforce_loop_bounds_for_entry(
+    // programs skip the trip math inside, but the invocation total is
+    // still recorded for callers. Nested callee enforcements already ran
+    // (their totals sit in `costs`), so body calls compose here.
+    let (_, total) = crate::bound::enforce_loop_bounds_for_entry(
         cfg,
         insns,
         &snapshots,
         config.max_loop_steps,
         entry_pc,
         owners,
+        &config.call_sites,
+        costs,
     )?;
+    if !costs.iter().any(|(entry, _)| *entry == entry_pc) {
+        costs.push((entry_pc, total));
+    }
 
     active_entries.pop();
     Ok((VerifiedProgram { trace, total_pc }, exit_state))
@@ -821,6 +835,7 @@ fn verify_subprogram_call(
     active_entries: &mut Vec<usize>,
     entries: &[usize],
     owners: &[usize],
+    costs: &mut Vec<(usize, u64)>,
 ) -> Result<(), VerifyError> {
     let Insn::Call { func } = insn else {
         return Err(VerifyError::CrossSubprogramJump { pc });
@@ -868,6 +883,7 @@ fn verify_subprogram_call(
         active_entries,
         entries,
         owners,
+        costs,
     )?;
     if collect_trace {
         trace.extend(callee_result.trace);
@@ -1960,19 +1976,23 @@ mod tests {
         let _ = (Operand::Imm(0), Width::B64);
     }
 
-    /// A call in a natural-loop body rejects until callee costs compose.
+    /// A call in a natural-loop body composes: the callee's two
+    /// straight-line steps join the per-visit body, and the proven
+    /// trip count covers the total. The counter lives in callee-saved
+    /// `r6` — a call-clobbered `r1`–`r5` counter would (correctly)
+    /// stay unprovable.
     #[test]
-    fn loop_containing_subprogram_call_rejects() {
+    fn loop_containing_subprogram_call_composes() {
         use ebpf_isa::insn::{Insn, Operand, Width};
 
         let insns = vec![
-            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(1), src: Operand::Imm(0) },
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(6), src: Operand::Imm(0) },
             Insn::Call { func: 5 },
-            Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(1), src: Operand::Imm(1) },
+            Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(6), src: Operand::Imm(1) },
             Insn::Jump {
                 width: Width::B64,
                 op: JumpOp::Lt,
-                dst: Reg(1),
+                dst: Reg(6),
                 src: Operand::Imm(3),
                 offset: -3,
             },
@@ -1982,9 +2002,14 @@ mod tests {
         ];
         let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
         let config = super::VerifyConfig::default().with_call_sites(vec![1]);
+        super::verify_with_config(&insns, &cfg, &config)
+            .unwrap_or_else(|err| panic!("loop with call should verify: {err}"));
+        // Same loop under a tight budget (limit one below the proven
+        // total must fail at the latch with the inferred trip count).
+        let config = super::VerifyConfig::with_loop_steps(19).with_call_sites(vec![1]);
         assert_eq!(
             super::verify_with_config(&insns, &cfg, &config).unwrap_err(),
-            VerifyError::UnboundedLoop { pc: 1 }
+            VerifyError::LoopBudgetExceeded { pc: 3, trip: 4, limit: 19 }
         );
     }
 

@@ -71,10 +71,15 @@ pub fn enforce_loop_bounds(
 
 /// Enforces only the natural loops owned by one linked subprogram entry.
 ///
+/// Calls in loop bodies compose through `costs` (entry pc → invocation
+/// total); the transfer guarantees every body call site hits the map,
+/// and a miss fails closed.
+///
 /// # Errors
 ///
 /// Returns [`VerifyError::UnboundedLoop`] for unprovable loops and
 /// [`VerifyError::LoopBudgetExceeded`] when a proven loop exceeds the budget.
+#[allow(clippy::too_many_arguments)]
 pub fn enforce_loop_bounds_for_entry(
     cfg: &Cfg,
     insns: &[Insn],
@@ -82,13 +87,25 @@ pub fn enforce_loop_bounds_for_entry(
     max_steps: Option<u64>,
     entry_pc: usize,
     owners: &[usize],
-) -> Result<Vec<LoopBound>, VerifyError> {
+    call_sites: &[usize],
+    costs: &[(usize, u64)],
+) -> Result<(Vec<LoopBound>, u64), VerifyError> {
     let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
-    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, entry, Some((entry_pc, owners)))
+    enforce_loop_bounds_inner(
+        cfg,
+        insns,
+        snapshots,
+        max_steps,
+        entry,
+        Some((entry_pc, owners)),
+        call_sites,
+        costs,
+    )
 }
 
 /// Enforces loop bounds for loops dominated from `entry`, optionally filtered
 /// to the basic blocks owned by that linked subprogram.
+#[allow(clippy::too_many_arguments)]
 fn enforce_loop_bounds_inner(
     cfg: &Cfg,
     insns: &[Insn],
@@ -96,9 +113,18 @@ fn enforce_loop_bounds_inner(
     max_steps: Option<u64>,
     entry: NodeIndex,
     owner: Option<(usize, &[usize])>,
-) -> Result<Vec<LoopBound>, VerifyError> {
+    call_sites: &[usize],
+    costs: &[(usize, u64)],
+) -> Result<(Vec<LoopBound>, u64), VerifyError> {
+    let mut calls = Vec::with_capacity(call_sites.len());
+    for &site in call_sites {
+        calls.push((site, call_target(insns, site)?));
+    }
     if !ebpf_cfg::has_back_edge(cfg) {
-        return Ok(Vec::new());
+        // No loops: no trip math, but callers still need the
+        // straight-line invocation total (calls execute once each).
+        let total = invocation_total(cfg, &[], &[], &calls, costs, owner, entry)?;
+        return Ok((Vec::new(), total));
     }
 
     let (mut loops, dom) = natural_loops(cfg, entry);
@@ -110,12 +136,17 @@ fn enforce_loop_bounds_inner(
     // Inner-first: strictly smaller bodies solve before the bodies that
     // contain them, so enclosing totals can substitute inner ones (the
     // `totals[j]` lookup below always hits — failure returns early).
+    let mut calls = Vec::with_capacity(call_sites.len());
+    for &site in call_sites {
+        calls.push((site, call_target(insns, site)?));
+    }
+
     let mut order: Vec<usize> = (0..loops.len()).collect();
     order.sort_by_key(|&i| loops[i].body.len());
     let mut totals: Vec<Option<u128>> = vec![None; loops.len()];
     let mut out = Vec::with_capacity(loops.len());
     for i in order {
-        let total = loop_total(cfg, insns, snapshots, &loops, &totals, i, &dom)?;
+        let total = loop_total(cfg, insns, snapshots, &loops, &totals, i, &dom, &calls, costs)?;
         totals[i] = Some(u128::from(total.steps));
         if let Some(max) = max_steps
             && total.steps > max
@@ -134,35 +165,21 @@ fn enforce_loop_bounds_inner(
     Ok(out)
 }
 
-/// Rejects linked subprogram calls inside loops until callee cost composes.
+/// Resolves a call site to its callee entry: the linked absolute target.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::UnboundedLoop`] when a call site belongs to a natural loop.
-pub fn ensure_calls_outside_loops(
-    cfg: &Cfg,
-    call_sites: &[usize],
-    entry_pc: usize,
-    owners: &[usize],
-) -> Result<(), VerifyError> {
-    if call_sites.is_empty() || !ebpf_cfg::has_back_edge(cfg) {
-        return Ok(());
+/// Returns [`VerifyError::UnboundedLoop`] for anything but an
+/// in-range `Insn::Call` (linker-validated, unreachable in practice —
+/// fail closed anyway, never miscompile).
+fn call_target(insns: &[Insn], site: usize) -> Result<usize, VerifyError> {
+    match insns.get(site) {
+        Some(Insn::Call { func }) => usize::try_from(*func)
+            .ok()
+            .filter(|&target| target < insns.len())
+            .ok_or(VerifyError::UnboundedLoop { pc: site }),
+        _ => Err(VerifyError::UnboundedLoop { pc: site }),
     }
-
-    let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
-    let (loops, _) = natural_loops(cfg, entry);
-    for loop_desc in loops {
-        if !loop_desc.body.iter().all(|node| owners.get(node.index()) == Some(&entry_pc)) {
-            continue;
-        }
-        for &pc in call_sites {
-            let block = cfg.block_at(ebpf_cfg::Pc(pc));
-            if owners.get(block.index()) == Some(&entry_pc) && loop_desc.body.contains(&block) {
-                return Err(VerifyError::UnboundedLoop { pc });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A natural loop: back-edge plus attributed body.
@@ -233,6 +250,11 @@ fn block_len(cfg: &Cfg, node: NodeIndex) -> u128 {
 /// straight block costs with strictly nested loops substituted by their
 /// totals (each outer visit runs an enclosed loop to completion; the
 /// substitution over-approximates conditional inner loops, soundly).
+/// Linked calls in the body contribute the callee's full invocation
+/// cost (looked up in `costs` by entry pc; the transfer guarantees
+/// the hit, a miss fails closed). The call slot's own dispatch step
+/// stays in the straight count; the callee total starts past it.
+#[allow(clippy::too_many_arguments)]
 fn loop_total(
     cfg: &Cfg,
     insns: &[Insn],
@@ -241,6 +263,8 @@ fn loop_total(
     totals: &[Option<u128>],
     index: usize,
     dom: &Dominators<NodeIndex>,
+    calls: &[(usize, usize)],
+    costs: &[(usize, u64)],
 ) -> Result<LoopBound, VerifyError> {
     let desc = &loops[index];
     let (cond_pc, traversals) = infer_traversals(cfg, insns, snapshots, desc, loops, dom)?;
@@ -259,7 +283,7 @@ fn loop_total(
 
         body += match inner {
             Some((j, _)) => totals[j].unwrap_or_else(|| block_len(cfg, *node)),
-            None => block_len(cfg, *node),
+            None => block_len(cfg, *node).saturating_add(call_extra),
         };
     }
     // `traversals + 1` latch visits (the final pass exits); every visit

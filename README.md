@@ -4,8 +4,8 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-415-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-46-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-419-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-47-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
@@ -148,6 +148,7 @@ Highlights:
 | `rodata_lookup.o` | Clang-built XDP prog: const-table data reloc links at load, exit 30 |
 | `data_lookup.o` | Clang-built XDP prog (`-O0`): mutable-table `.data` reloc links at load, exit 33; `optimize` links it with no `--maps` |
 | `subprog_call.o` | Clang-built XDP prog: subprogram calls link, verify, run, and optimize (exit 83; optimized output restages via printed `--call-sites`) |
+| `subprog_loop_call.o` | Clang-built XDP prog: bounded loop around a subprogram call verifies via cost composition, exit 0 (null ctx) / 100 (xdp) |
 | `reloc_btf.o` | Same probe with debug info: `inspect` shows the BTF block |
 | `core_local.o` / `core_target.o` | Clang-built CO-RE field offset relocation against a reordered target layout |
 | `writable_data.o` | Clang-built XDP prog: mutable-global store/load roundtrip through `.data`, exit 42 |

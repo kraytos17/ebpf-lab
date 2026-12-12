@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus ten clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus eleven clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The forty-six programs
+## The forty-seven programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -57,6 +57,7 @@ the raw decoder).
 | `data_lookup.o` | 5 slots (4 insns) | Clang `-O0` mutable-table probe: `dtable[2]` via one `R_BPF_64_64` reloc for `.data` (variable symbol, `WA` flags) | 33 (`xdp` run; default `verify` rejects the uninitialized context spill) | Writable-ELF staging: `inspect` lists the `.data` section as writable, `verify --packet-len` accepts, `optimize` links with no `--maps`. Generated with `clang -target bpf -O0 -c data_lookup.c -o data_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
 | `subprog_call.o` | 9 slots (5insns) | Clang `-O2` XDP entry calls one `noinline` helper twice; two `R_BPF_64_32` relocs at byte offsets 8 and 24 target `.text` | 83 | Subprogram linking, private frames and return-to-caller; generated with clang 23.1.5 from `subprog_call.c` below |
 | `subprog_recursive.o` | 19 slots (4insns) | Clang `-O0` recursive helper; entry reloc targets `.text`, recursive `.text` call is direct relative with no reloc | rejects with `RecursiveCall` under `--packet-len 64` | Direct-call linking plus verifier recursion detection; generated with clang 23.1.5 from `subprog_recursive.c` below |
+| `subprog_loop_call.o` | 14 slots (10insns) | Clang `-O2` XDP prog: bounded `do`–`while` loop around a `noinline` helper call; one `R_BPF_64_32` reloc at byte offset 0x28 targets `.text` | accepts under `--packet-len 64`, `run` exits 0, `xdp` exits 100 | Loop-call cost composition (trips × (body + callee)); the unroll-disable pragma keeps the back-edge conditional shape the trip analysis attributes; generated with clang 23.1.5 from `subprog_loop_call.c` below |
 | `core_local.o` | 2 slots (2insns) | CO-RE field offset immediate | 8 with `core_target.o` | Clang 23.1.5, `-target bpf -O2 -g`; resolves `task_struct.pid` against the target layout below |
 | `writable_data.o` | 6 slots (5insns) | Clang `-O2` counter probe: `counter += 1` via one `R_BPF_64_64` reloc for `.data` (variable symbol) | 42 | Mutable-global roundtrip through writable staging; generated with clang 23.1.5 from `wdata.c` below |
 | `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
@@ -119,6 +120,29 @@ __attribute__((section("xdp"), used))
 int xdp_prog(void *ctx) {
     (void)ctx;
     return down(5);
+}
+```
+
+`subprog_loop_call.c` → `subprog_loop_call.o` (`-O2`; the unroll-disable pragma keeps a latch-conditional back-edge — the shape trip inference attributes — and the null-ctx guard keeps `run` deterministic):
+
+```c
+static __attribute__((noinline)) int helper(int x) {
+    return x * 2 + 1;
+}
+
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    int n = ctx ? 10 : 0;
+    if (n <= 0)
+        return 0;
+    int sum = 0;
+    int i = 0;
+#pragma clang loop unroll(disable)
+    do {
+        sum += helper(i);
+        i++;
+    } while (i < n);
+    return sum;
 }
 ```
 

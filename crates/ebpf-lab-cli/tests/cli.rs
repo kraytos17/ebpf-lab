@@ -432,6 +432,28 @@ fn xdp_data_exit_value() {
 }
 
 #[test]
+fn verify_and_run_subprog_loop_call() {
+    // Bounded loop around a linked subprogram call: trips compose
+    // with the callee cost and verify; `run` without a packet takes
+    // the null-ctx exit, `xdp` runs all ten iterations.
+    let out = run_ok(&[
+        "verify",
+        &fixture("subprog_loop_call.o").to_string_lossy(),
+        "--packet-len",
+        "64",
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("subprog_loop_call.o").to_string_lossy()]);
+    assert!(out.contains("exit: 0"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("subprog_loop_call.o").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+    ]);
+    assert!(out.contains("(100)"), "out: {out}");
+}
+
+#[test]
 fn optimize_data_links_without_maps() {
     // Data addresses are self-contained (staged from the file itself),
     // so unlike map-fd relocs they need no `--maps` table to optimize.

@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-verifier`: compose subprogram calls inside loops (callee
+  invocation cost × caller trips, memoized per entry, fail-closed on
+  missing targets); previously rejected loop-call shapes now verify,
+  with fixtures `subprog_loop_call.o` (accept, `xdp` exit 100).
 - `ebpf-ssa`: optimize linked subprogram programs (`SubCall` IR,
   callee fill with unknown entry parameters, DCE/lower call-target
   seeding, remapped sidecar from `lower`); `optimize` prints
