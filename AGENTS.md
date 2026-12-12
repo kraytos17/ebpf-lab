@@ -225,8 +225,11 @@ behaviour without reading the body.
 - **Addresses**: stack `[STACK_BASE-512, STACK_BASE)`, packet at
   `PACKET_BASE`, map scratch at `MAP_SCRATCH_BASE` (higher priority than
   packet in `classify`), read-only data at `RODATA_BASE` (concatenated
-  `.rodata`/`.data` image staged by `install_rodata`, fully initialized
-  by construction, stores fault). Scratch holds exactly one value
+  `.rodata` image staged by `install_rodata`, fully initialized by
+  construction, stores fault) plus writable data at `DATA_BASE`
+  (concatenated `.data` image with zero-filled `.bss`, staged by
+  `install_writable_data`, fully initialized by construction, stores
+  mutate the image). Scratch holds exactly one value
   (latest lookup); always readable, alignment-checked, bounds-checked.
 - **`MemoryView`** is the single chokepoint: `load`/`store` route by region.
   Bounds are checked **before** alignment (kernel diagnostic priority).

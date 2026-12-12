@@ -333,8 +333,10 @@ fn load_decoded_with_maps(
 
 /// Build a data-section name → (staged base, length) table.
 ///
-/// Sections concatenate in object order from [`ebpf_vm::RODATA_BASE`];
-/// [`stage_data`] must use the same layout so addresses agree.
+/// Read-only sections concatenate in object order from
+/// [`ebpf_vm::RODATA_BASE`], writable sections from
+/// [`ebpf_vm::DATA_BASE`]; [`stage_data`] and [`stage_writable_data`]
+/// must use the same layout so addresses agree.
 fn data_table(prog: &ebpf_elf::ElfProgram) -> HashMap<String, (i64, usize)> {
     let mut table = HashMap::new();
     let mut base = ebpf_vm::RODATA_BASE;
@@ -342,15 +344,31 @@ fn data_table(prog: &ebpf_elf::ElfProgram) -> HashMap<String, (i64, usize)> {
         table.insert(section.name.clone(), (base, section.bytes.len()));
         base = base.saturating_add(i64::try_from(section.bytes.len()).unwrap_or(i64::MAX));
     }
+    base = ebpf_vm::DATA_BASE;
+    for section in &prog.writable_data_sections {
+        table.insert(section.name.clone(), (base, section.bytes.len()));
+        base = base.saturating_add(i64::try_from(section.bytes.len()).unwrap_or(i64::MAX));
+    }
     table
 }
 
-/// Concatenate a program's data sections in object order (the layout
-/// [`data_table`] assigns addresses from).
+/// Concatenate a program's read-only data sections in object order (the
+/// layout [`data_table`] assigns addresses from).
 fn stage_data(prog: &ebpf_elf::ElfProgram) -> Vec<u8> {
     let len = prog.data_sections.iter().map(|s| s.bytes.len()).sum();
     let mut out = Vec::with_capacity(len);
     for section in &prog.data_sections {
+        out.extend_from_slice(&section.bytes);
+    }
+    out
+}
+
+/// Concatenate a program's writable data sections in object order (the
+/// layout [`data_table`] assigns addresses from).
+fn stage_writable_data(prog: &ebpf_elf::ElfProgram) -> Vec<u8> {
+    let len = prog.writable_data_sections.iter().map(|s| s.bytes.len()).sum();
+    let mut out = Vec::with_capacity(len);
+    for section in &prog.writable_data_sections {
         out.extend_from_slice(&section.bytes);
     }
     out
@@ -373,9 +391,15 @@ fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
             );
         }
 
-        println!("Data sections: {}", prog.meta.data_sections.len());
+        println!(
+            "Data sections: {}",
+            prog.meta.data_sections.len() + prog.meta.writable_data_sections.len()
+        );
         for section in &prog.meta.data_sections {
             println!("  data {} ({} bytes)", section.name, section.bytes.len());
+        }
+        for section in &prog.meta.writable_data_sections {
+            println!("  data {} ({} bytes, writable)", section.name, section.bytes.len());
         }
 
         println!();
@@ -456,6 +480,7 @@ fn cmd_verify(
         maps: descs.clone(),
         packet_len,
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
     };
@@ -464,8 +489,10 @@ fn cmd_verify(
         // Staged data length rides per program (sections live on the
         // metadata, not the flags); empty means unstaged (`None`).
         let staged = stage_data(&prog.meta);
+        let writable = stage_writable_data(&prog.meta);
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
+            writable_data_len: (!writable.is_empty()).then_some(writable.len()),
             call_sites: prog.call_sites.clone(),
             ..base_config.clone()
         };
@@ -517,9 +544,10 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
     };
 
     for prog in programs {
-        // Stage linked read-only data before execution (empty when the
-        // object carries no data sections).
+        // Stage linked data before execution (empty when the object
+        // carries no data sections).
         let staged = stage_data(&prog.meta);
+        let writable = stage_writable_data(&prog.meta);
         let call_sites = prog.call_sites.clone();
         let mut vm = if stores.is_empty() {
             ebpf_vm::Vm::new(prog.insns)
@@ -530,6 +558,9 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
         vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);
+        }
+        if !writable.is_empty() {
+            vm.install_writable_data(writable);
         }
         if !trace {
             match vm.run(DEFAULT_MAX_STEPS) {
@@ -591,6 +622,7 @@ fn cmd_xdp(
         maps: load_maps(link.maps)?,
         packet_len: Some(packet.len()),
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
     };
@@ -604,8 +636,10 @@ fn cmd_xdp(
 
     for prog in load_decoded_with_maps(path, &config.maps, link.target_btf)? {
         let staged = stage_data(&prog.meta);
+        let writable = stage_writable_data(&prog.meta);
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
+            writable_data_len: (!writable.is_empty()).then_some(writable.len()),
             call_sites: prog.call_sites.clone(),
             ..config.clone()
         };
@@ -629,6 +663,9 @@ fn cmd_xdp(
         vm.install_subprogram_calls(&call_sites);
         if !staged.is_empty() {
             vm.install_rodata(staged);
+        }
+        if !writable.is_empty() {
+            vm.install_writable_data(writable);
         }
 
         vm.install_xdp_packet(ebpf_vm::PacketBuffer::from(packet.as_slice()));

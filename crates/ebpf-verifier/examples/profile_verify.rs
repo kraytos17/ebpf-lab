@@ -90,6 +90,7 @@ fn main() {
             maps: Vec::new(),
             packet_len: None,
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
         };
@@ -109,6 +110,7 @@ fn main() {
         maps: test_maps(),
         packet_len: None,
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
     };
@@ -121,6 +123,7 @@ fn main() {
         maps: Vec::new(),
         packet_len: Some(54),
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
     };

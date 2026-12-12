@@ -4,15 +4,15 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-403-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-44-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-410-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-46-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
 Implements the **decode → disassemble → CFG → VM → verify → optimize** pipeline:
 a memory model (uninitialized-stack detection, alignment enforcement, packet,
-map, and read-only data regions), an XDP packet simulator (`xdp` subcommand,
-`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus six
+map, and read-only/writable data regions), an XDP packet simulator (`xdp` subcommand,
+`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus ten
 clang-built objects, three libFuzzer harnesses, property-based tests, and golden/snapshot coverage.
 
 ## Quickstart
@@ -79,7 +79,7 @@ ambiguous relocations instead of emitting poisoned instructions.
 | [`ebpf-elf`](crates/ebpf-elf) | ELF `.o` parsing, section extraction, BTF parsing and relocation linking | `ElfProgram`, `Btf`, `CoreRelocation`, `resolve_core_relocations`, `resolve_all_relocs` |
 | [`ebpf-disasm`](crates/ebpf-disasm) | Bytecode → human-readable text | `disassemble`, `Display for Insn` |
 | [`ebpf-cfg`](crates/ebpf-cfg) | Control-flow graph construction | `BasicBlock`, `Cfg`, `Pc`, `Slot`, `to_dot` |
-| [`ebpf-vm`](crates/ebpf-vm) | Interpreter + memory + map/XDP/rodata simulator | `Vm`, `ExecInsn`, `MemoryView`, `MemError`, `MapStore`, `MapDesc`, `XdpAction`, `run_xdp`, `RODATA_BASE` |
+| [`ebpf-vm`](crates/ebpf-vm) | Interpreter + memory + map/XDP/data-region simulator | `Vm`, `ExecInsn`, `MemoryView`, `MemError`, `MapStore`, `MapDesc`, `XdpAction`, `run_xdp`, `RODATA_BASE`, `DATA_BASE` |
 | [`ebpf-verifier`](crates/ebpf-verifier) | Static verifier (interval lattice, widening, typed + map helpers, packet/data/loop bounds) | `verify`, `verify_with_config`, `verify_traced`, `Range`, `VerifierState`, `VerifyError`, `HelperSignature`, `MapPtr`, `MaybeMapPtr`, `PacketPtr`, `DataPtr`, `LoopBound` |
 | [`ebpf-ssa`](crates/ebpf-ssa) | Register SSA + optimizer (Braun construction, fold/copy/DCE, lowering) | `build_ssa`, `optimize`, `lower`, `SsaProgram`, `SsaError` |
 | [`ebpf-lab-cli`](crates/ebpf-lab-cli) | `ebpf-lab` binary | clap derive, tracing |
@@ -99,8 +99,9 @@ The interpreter's `MemoryView` routes every load/store through a single chokepoi
 | XDP context stores | `OutOfBounds` | Read-only, like packet |
 | Map scratch OOB | `OutOfBounds` | Readable scratch at `MAP_SCRATCH_BASE` (latest lookup value) |
 | Map scratch misaligned | `Misaligned` | Natural alignment enforced, toggleable |
-| Read-only data | `OutOfBounds` past staged bytes | Read-only bytes at `RODATA_BASE` (staged `.rodata`/`.data`, fully initialized) |
+| Read-only data | `OutOfBounds` past staged bytes | Read-only bytes at `RODATA_BASE` (staged `.rodata`, fully initialized) |
 | Read-only data stores | `OutOfBounds` | Read-only, like packet |
+| Writable data | `OutOfBounds` past staged bytes | Writable bytes at `DATA_BASE` (staged `.data` + zero-filled `.bss`, fully initialized; stores mutate the image) |
 
 Bounds are checked **before** alignment, so a straddling access reports the
 range fault — matching the kernel verifier's diagnostic priority.
@@ -147,6 +148,8 @@ Highlights:
 | `data_lookup.o` | Clang-built XDP prog (`-O0`): mutable-table `.data` reloc links at load, exit 33; `optimize` links it with no `--maps` |
 | `reloc_btf.o` | Same probe with debug info: `inspect` shows the BTF block |
 | `core_local.o` / `core_target.o` | Clang-built CO-RE field offset relocation against a reordered target layout |
+| `writable_data.o` | Clang-built XDP prog: mutable-global store/load roundtrip through `.data`, exit 42 |
+| `bss_zero.o` | Clang-built XDP prog: zero-filled `.bss` read, exit 0 |
 | `loop_unbounded.bin` | `UnboundedLoop` rejection (exitless loops prove no trip count) |
 | `loop_over_budget.bin` | Accepted-but-over-budget gap pin: 10M-bound loop vs the 1M CLI budget |
 

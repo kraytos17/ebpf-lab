@@ -51,6 +51,7 @@ fn prepared(
         maps,
         packet_len,
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
     };

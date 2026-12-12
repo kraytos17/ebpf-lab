@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus eight clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus ten clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The forty-four programs
+## The forty-six programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -54,10 +54,12 @@ the raw decoder).
 | `reloc_map_lookup.o` | 12 slots (11 insns) | clang-built XDP prog: stack key, `ld_imm_dw r1, my_map` + `R_BPF_64_64` reloc at slot 4, `call 1`, null-guard, `XDP_DROP`/`XDP_PASS` | 1 (empty-map miss → drop) | Map-fd relocation linking (v0.11): `inspect` lists the reloc, `verify`/`run` resolve it via `maps_named.json`, unresolved is a fatal link error. Generated with `clang -target bpf -O2 -c prog.c -o reloc_map_lookup.o` (probe source below); fuzz corpus excludes it (`*.bin` only) |
 | `reloc_btf.o` | 12 slots (11 insns) | Same probe rebuilt with `-g`: identical program + reloc, plus `.BTF` (401 B) and `.BTF.ext` (112 B) | 1 (empty-map miss → drop) | BTF presence (v0.11): `inspect` prints the BTF block; `verify`/`run` ignore debug sections. Generated with `clang -target bpf -O2 -g -c prog.c -o reloc_btf.o` (clang 23.1.1, probe source below); fuzz corpus excludes it |
 | `rodata_lookup.o` | 5 slots (4 insns) | Clang `-O0` const-table probe: `table[2]` via one `R_BPF_64_64` reloc for `.rodata` (section symbol) | 30 (`xdp` run; default `verify` rejects the uninitialized context spill) | Static-data linking (v0.12): `inspect` lists the reloc + data section, `verify` threads the staged length, `xdp` exits 30. Generated with `clang -target bpf -O0 -c fix.c -o rodata_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
-| `data_lookup.o` | 5 slots (4 insns) | Clang `-O0` mutable-table probe: `dtable[2]` via one `R_BPF_64_64` reloc for `.data` (section symbol, `WA` flags — staged read-only like `.rodata`) | 33 (`xdp` run; default `verify` rejects the uninitialized context spill) | Writable-ELF read-only staging: `inspect` lists the `.data` section, `verify --packet-len` accepts, `optimize` links with no `--maps`. Generated with `clang -target bpf -O0 -c data_lookup.c -o data_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
+| `data_lookup.o` | 5 slots (4 insns) | Clang `-O0` mutable-table probe: `dtable[2]` via one `R_BPF_64_64` reloc for `.data` (variable symbol, `WA` flags) | 33 (`xdp` run; default `verify` rejects the uninitialized context spill) | Writable-ELF staging: `inspect` lists the `.data` section as writable, `verify --packet-len` accepts, `optimize` links with no `--maps`. Generated with `clang -target bpf -O0 -c data_lookup.c -o data_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
 | `subprog_call.o` | 9 slots (5insns) | Clang `-O2` XDP entry calls one `noinline` helper twice; two `R_BPF_64_32` relocs at byte offsets 8 and 24 target `.text` | 83 | Subprogram linking, private frames and return-to-caller; generated with clang 23.1.5 from `subprog_call.c` below |
 | `subprog_recursive.o` | 19 slots (4insns) | Clang `-O0` recursive helper; entry reloc targets `.text`, recursive `.text` call is direct relative with no reloc | rejects with `RecursiveCall` under `--packet-len 64` | Direct-call linking plus verifier recursion detection; generated with clang 23.1.5 from `subprog_recursive.c` below |
 | `core_local.o` | 2 slots (2insns) | CO-RE field offset immediate | 8 with `core_target.o` | Clang 23.1.5, `-target bpf -O2 -g`; resolves `task_struct.pid` against the target layout below |
+| `writable_data.o` | 6 slots (5insns) | Clang `-O2` counter probe: `counter += 1` via one `R_BPF_64_64` reloc for `.data` (variable symbol) | 42 | Mutable-global roundtrip through writable staging; generated with clang 23.1.5 from `wdata.c` below |
+| `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -174,6 +176,31 @@ mutable table, so the section is `.data` instead):
 static unsigned int dtable[4] = {11, 22, 33, 44};
 __attribute__((section("xdp"), used))
 int xdp_prog(void *ctx) { return dtable[2]; }
+```
+
+`wdata.c` → `writable_data.o` (`-O2`; the increment keeps the access
+from folding away, and the variable symbol carries the section offset):
+
+```c
+int counter = 41;
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    counter += 1;
+    return counter;
+}
+```
+
+`bss.c` → `bss_zero.o` (`-O2`; `.bss` is `NOBITS`, staged zero-filled
+from the header size):
+
+```c
+int seen;
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    return seen;
+}
 ```
 
 ## The three packets (raw bytes, `.pkt`)

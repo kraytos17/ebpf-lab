@@ -269,12 +269,18 @@ pub struct ElfProgram {
     pub bytes: Vec<u8>,
     /// Relocations that must be resolved before execution.
     pub relocations: Vec<Relocation>,
-    /// Captured data sections (`.rodata*`, `.data*`) for data relocs.
+    /// Captured read-only data sections (`.rodata*`) for data relocs.
     ///
     /// Empty for flat `.bin` loads and objects without static data. The
     /// CLI stages these into the VM and resolves data relocations
     /// against them before decode.
     pub data_sections: Vec<DataSection>,
+    /// Captured writable data sections (`.data*`, `.bss*`) for data relocs.
+    ///
+    /// `.bss` occupies no file bytes and is zero-filled from the section
+    /// header size at load. Staged into the VM's writable data region;
+    /// empty when the object carries no mutable statics.
+    pub writable_data_sections: Vec<DataSection>,
     /// Captured subprogram sections (`.text*`) for call relocs.
     ///
     /// Empty for flat `.bin` loads and objects without subprograms.
@@ -385,6 +391,7 @@ impl ElfProgram {
     ///     data_sections: Vec::new(),
     ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
+    ///     writable_data_sections: Vec::new(),
     /// };
     /// let fds = HashMap::from([("my_map".to_string(), 1)]);
     /// prog.resolve_map_relocs(&fds).unwrap();
@@ -515,6 +522,7 @@ impl ElfProgram {
     ///     data_sections: Vec::new(),
     ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
+    ///     writable_data_sections: Vec::new(),
     /// };
     /// let data = HashMap::from([(".rodata".to_string(), (0x5_0000i64, 20usize))]);
     /// prog.resolve_data_relocs(&data).unwrap();
@@ -676,6 +684,7 @@ impl ElfProgram {
     ///         name: ".text".into(),
     ///         bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     ///     }],
+    ///     writable_data_sections: Vec::new(),
     /// };
     /// let mut calls = Vec::new();
     /// prog.resolve_call_relocs(&mut calls).unwrap();
@@ -1030,6 +1039,7 @@ impl ElfProgram {
     ///     data_sections: Vec::new(),
     ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
+    ///     writable_data_sections: Vec::new(),
     /// };
     /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new()).unwrap();
     /// ```
@@ -1249,34 +1259,16 @@ pub fn load_object(path: &Path) -> Result<Vec<ElfProgram>, ElfError> {
 /// - [`ElfError::NoPrograms`] when no section classifies as a program.
 pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError> {
     let obj = object::File::parse(data)?;
-    // Data sections first: programs resolve relocations against them, and
-    // section order puts `.rodata`/`.data` after the code.
-    let mut data_sections = Vec::new();
-    for section in obj.sections() {
-        let Ok(name) = section.name() else { continue };
-        if !is_data_section(name) {
-            continue;
-        }
-
-        let Ok(bytes) = section.data() else { continue };
-        data_sections.push(DataSection { name: name.to_string(), bytes: bytes.to_vec() });
-    }
-
+    // Read-only data first, then writable data, then subprograms:
+    // programs resolve relocations against them, and section order puts
+    // data and code after the entry section.
+    let data_sections = capture_sections(&obj, is_data_section);
+    let writable_data_sections = capture_sections(&obj, is_writable_data_section);
     // Subprogram sections ride along the same way: call relocations
     // resolve against them, and section order keeps `.text` after code.
     // Relocation sections (`.rel.text`) never match — the leading-dot
     // rule would otherwise admit debug info the same way.
-    let mut text_sections = Vec::new();
-    for section in obj.sections() {
-        let Ok(name) = section.name() else { continue };
-        if !is_text_section(name) {
-            continue;
-        }
-
-        let Ok(bytes) = section.data() else { continue };
-        text_sections.push(DataSection { name: name.to_string(), bytes: bytes.to_vec() });
-    }
-
+    let text_sections = capture_sections(&obj, is_text_section);
     let core_relocations = if let Some(ext) = obj.section_by_name(".BTF.ext") {
         let local = obj.section_by_name(".BTF").ok_or(ElfError::MissingBtf)?;
         let btf = parse_btf_section(local.data().map_err(ElfError::Parse)?)?;
@@ -1293,38 +1285,17 @@ pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError>
         };
 
         let Ok(bytes) = section.data() else { continue };
+        let mut prog_bytes = bytes.to_vec();
         let relocations = section
             .relocations()
             .map(|(offset, reloc)| {
-                let symbol = match reloc.target() {
-                    object::RelocationTarget::Symbol(idx) => {
-                        obj.symbol_by_index(idx).ok().and_then(|s| {
-                            // Section symbols carry no name (`st_name = 0`);
-                            // fall back to the section header name (what
-                            // `readelf` prints for the same entry).
-                            let section_name = || match s.section() {
-                                object::SymbolSection::Section(sidx) => obj
-                                    .section_by_index(sidx)
-                                    .ok()
-                                    .and_then(|sec| sec.name().ok().map(str::to_string)),
-                                _ => None,
-                            };
-                            s.name()
-                                .ok()
-                                .filter(|n| !n.is_empty())
-                                .map_or_else(section_name, |name| Some(name.to_string()))
-                        })
-                    }
-                    _ => None,
-                };
                 let r_type = match reloc.flags() {
                     object::RelocationFlags::Elf { r_type } => Some(r_type.0),
                     _ => None,
                 };
-
                 Relocation {
                     offset,
-                    symbol,
+                    symbol: link_symbol(&obj, reloc.target(), &mut prog_bytes, offset),
                     kind: reloc.kind() as u8,
                     r_type,
                     addend: reloc.addend(),
@@ -1334,9 +1305,10 @@ pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError>
         programs.push(ElfProgram {
             name: name.to_string(),
             prog_type,
-            bytes: bytes.to_vec(),
+            bytes: prog_bytes,
             relocations,
             data_sections: data_sections.clone(),
+            writable_data_sections: writable_data_sections.clone(),
             text_sections: text_sections.clone(),
             core_relocations: core_relocations
                 .iter()
@@ -1354,14 +1326,138 @@ pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError>
     Ok(programs)
 }
 
-/// Names a captured data section: `.rodata` / `.data` plus dotted
-/// suffixes (`.rodata.cst16`, `.data.rel.ro`, …). Relocation sections
-/// (`.rel*`), BTF, and debug info never match — the leading-dot rule
-/// would otherwise admit them.
+/// Capture sections in object order.
+///
+/// `.bss` is `SHT_NOBITS`: no file bytes, so it zero-fills from the
+/// header size and never trusts content length. Everything else copies
+/// section bytes verbatim.
+fn capture_sections(obj: &object::File<'_>, keep: impl Fn(&str) -> bool) -> Vec<DataSection> {
+    let mut out = Vec::new();
+    for section in obj.sections() {
+        let Ok(name) = section.name() else { continue };
+        if !keep(name) {
+            continue;
+        }
+        if is_bss_section(name) {
+            let Ok(size) = usize::try_from(section.size()) else { continue };
+            out.push(DataSection { name: name.to_string(), bytes: vec![0; size] });
+            continue;
+        }
+
+        let Ok(bytes) = section.data() else { continue };
+        out.push(DataSection { name: name.to_string(), bytes: bytes.to_vec() });
+    }
+    out
+}
+
+/// Resolve a relocation's display symbol, normalizing defined symbols in
+/// linkable sections to their section header.
+///
+/// Data relocations name variables (`counter` in `.data`) while resolvers
+/// key on section names: when the target is a defined symbol in a data
+/// or text section, the fold adds `st_value` into the wide-load
+/// placeholder and the symbol becomes the section name. Maps, undefined
+/// symbols, and non-wide slots keep their names; resolvers reject the
+/// unplaceable ones loudly downstream.
+fn link_symbol(
+    obj: &object::File<'_>,
+    target: object::RelocationTarget,
+    prog_bytes: &mut [u8],
+    offset: u64,
+) -> Option<String> {
+    let object::RelocationTarget::Symbol(idx) = target else {
+        return None;
+    };
+    let Ok(symbol) = obj.symbol_by_index(idx) else {
+        return None;
+    };
+    // Section symbols carry no name (`st_name = 0`); fall back to the
+    // section header name (what `readelf` prints for the same entry).
+    let section_name = || match symbol.section() {
+        object::SymbolSection::Section(sidx) => {
+            obj.section_by_index(sidx).ok().and_then(|sec| sec.name().ok().map(str::to_string))
+        }
+        _ => None,
+    };
+    let name = symbol
+        .name()
+        .ok()
+        .filter(|n| !n.is_empty())
+        .map_or_else(section_name, |name| Some(name.to_string()));
+    let link = match symbol.section() {
+        object::SymbolSection::Section(sidx) => obj
+            .section_by_index(sidx)
+            .ok()
+            .and_then(|sec| sec.name().ok())
+            .filter(|sec| {
+                is_data_section(sec) || is_writable_data_section(sec) || is_text_section(sec)
+            })
+            .map(|sec| (sec.to_string(), symbol.address())),
+        _ => None,
+    };
+    match (name, link) {
+        (Some(name), Some((sec, value))) => {
+            fold_symbol_value(prog_bytes, offset, value).then_some(sec).or(Some(name))
+        }
+        (symbol, _) => symbol,
+    }
+}
+
+/// Folds a defined symbol's section value into a wide-load placeholder.
+///
+/// Data relocations name variables (`counter` in `.data`), but resolvers
+/// key on section names: after this fold the in-place immediate holds
+/// `placeholder + st_value`, so renaming the symbol to its section is
+/// exact. Only `ld_imm_dw` slots fold (call slots keep their own
+/// convention); any shape, bound, or arithmetic failure keeps the
+/// original symbol, and the resolvers reject it loudly downstream.
+fn fold_symbol_value(prog_bytes: &mut [u8], offset: u64, value: u64) -> bool {
+    let Ok(first) = usize::try_from(offset) else {
+        return false;
+    };
+    let Some(op) = prog_bytes.get(first) else {
+        return false;
+    };
+    if *op != ebpf_isa::opcode::LD_IMM_DW {
+        return false;
+    }
+    let (Some(lo), Some(hi)) =
+        (prog_bytes.get(first + 4..first + 8), prog_bytes.get(first + 12..first + 16))
+    else {
+        return false;
+    };
+    let (Ok(lo), Ok(hi)) = (<[u8; 4]>::try_from(lo), <[u8; 4]>::try_from(hi)) else {
+        return false;
+    };
+    let Some(sum) = u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
+        .checked_add(value)
+    else {
+        return false;
+    };
+    let le = sum.to_le_bytes();
+    prog_bytes[first + 4..first + 8].copy_from_slice(&le[..4]);
+    prog_bytes[first + 12..first + 16].copy_from_slice(&le[4..]);
+    true
+}
+
+/// Names a captured read-only data section: `.rodata` plus dotted
+/// suffixes (`.rodata.cst16`, …). Relocation sections (`.rel*`), BTF,
+/// and debug info never match — the leading-dot rule would otherwise
+/// admit them.
 fn is_data_section(name: &str) -> bool {
-    matches!(name, ".rodata" | ".data")
-        || name.starts_with(".rodata.")
-        || name.starts_with(".data.")
+    matches!(name, ".rodata") || name.starts_with(".rodata.")
+}
+
+/// Names a captured writable data section: `.data` / `.bss` plus dotted
+/// suffixes. `.data.rel.ro` stays writable here (name-based split; the
+/// kernel would freeze it after linking — a documented simplification).
+fn is_writable_data_section(name: &str) -> bool {
+    matches!(name, ".data" | ".bss") || name.starts_with(".data.") || name.starts_with(".bss.")
+}
+
+/// Names a zero-filled section: `.bss` plus dotted suffixes.
+fn is_bss_section(name: &str) -> bool {
+    matches!(name, ".bss") || name.starts_with(".bss.")
 }
 
 /// Names a captured subprogram section: `.text` plus dotted suffixes
@@ -1464,6 +1560,7 @@ pub fn load_raw_bytes(path: &Path) -> Result<ElfProgram, ElfError> {
         bytes,
         relocations: Vec::new(),
         data_sections: Vec::new(),
+        writable_data_sections: Vec::new(),
         text_sections: Vec::new(),
         core_relocations: Vec::new(),
     })
@@ -1620,6 +1717,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         }
     }
 
@@ -1637,6 +1735,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         };
 
         prog.resolve_map_relocs(&fds()).unwrap();
@@ -1717,6 +1816,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         };
         assert_eq!(
             prog.resolve_map_relocs(&fds()).unwrap_err(),
@@ -1743,6 +1843,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         }
     }
 
@@ -1816,12 +1917,41 @@ mod tests {
     fn data_section_names() {
         assert!(is_data_section(".rodata"));
         assert!(is_data_section(".rodata.cst16"));
-        assert!(is_data_section(".data"));
-        assert!(is_data_section(".data.rel.ro"));
+        assert!(!is_data_section(".data"));
+        assert!(!is_data_section(".bss"));
         assert!(!is_data_section(".rel.rodata"));
         assert!(!is_data_section(".BTF"));
         assert!(!is_data_section(".symtab"));
         assert!(!is_data_section("xdp"));
+        assert!(is_writable_data_section(".data"));
+        assert!(is_writable_data_section(".data.rel.ro"));
+        assert!(is_writable_data_section(".bss"));
+        assert!(is_writable_data_section(".bss.vars"));
+        assert!(is_bss_section(".bss"));
+        assert!(is_bss_section(".bss.vars"));
+        assert!(!is_bss_section(".data"));
+        assert!(!is_writable_data_section(".rodata"));
+        assert!(!is_writable_data_section(".BTF"));
+    }
+
+    /// `fold_symbol_value` adds the section value into a wide-load
+    /// placeholder and refuses anything else, leaving bytes untouched.
+    #[test]
+    fn fold_symbol_value_shapes() {
+        // `ld_imm_dw` with low half `0x10`: folding 4 yields `0x14`.
+        let mut bytes = vec![
+            0x18, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert!(fold_symbol_value(&mut bytes, 0, 4));
+        assert_eq!(&bytes[4..8], &[0x14, 0x00, 0x00, 0x00]);
+        // Non-wide slot: no fold, no rename downstream.
+        let mut call = vec![0x85, 0x10, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff];
+        assert!(!fold_symbol_value(&mut call, 0, 4));
+        assert_eq!(&call[4..8], &[0xff, 0xff, 0xff, 0xff]);
+        // Offset past the image: no fold.
+        let mut short = vec![0x18, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(!fold_symbol_value(&mut short, 0, 4));
     }
 
     /// Mixed map + data relocations dispatch to their own tables, and the
@@ -1857,6 +1987,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         };
         let data =
             std::collections::HashMap::from([(".rodata".to_string(), (0x5_0000i64, 20usize))]);
@@ -1912,6 +2043,7 @@ mod tests {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             }],
+            writable_data_sections: Vec::new(),
         }
     }
 
@@ -1956,6 +2088,7 @@ mod tests {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             }],
+            writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
         prog.resolve_all_relocs(&fds(), &data_table(), &mut calls).unwrap();
@@ -1993,6 +2126,7 @@ mod tests {
             data_sections: Vec::new(),
             core_relocations: Vec::new(),
             text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
         prog.resolve_call_relocs(&mut calls).unwrap();
@@ -2022,6 +2156,7 @@ mod tests {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             }],
+            writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
         prog.resolve_call_relocs(&mut calls).unwrap();

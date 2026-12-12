@@ -61,7 +61,7 @@ pub const XDP_MD_BASE: i64 = 0x4_0000;
 /// Length of the staged `xdp_md` struct in bytes.
 pub const XDP_MD_LEN: usize = 8;
 
-/// Virtual address of staged read-only data (`.rodata`, `.data`).
+/// Virtual address of staged read-only data (`.rodata`).
 ///
 /// Well clear of every lower region so classification never overlaps;
 /// the [`MemRegion::Rodata`] arm in [`MemoryView::classify`] precedes
@@ -69,6 +69,15 @@ pub const XDP_MD_LEN: usize = 8;
 /// object file at link time and are fully initialized by construction.
 /// Stores fault (read-only, like packet).
 pub const RODATA_BASE: i64 = 0x5_0000;
+
+/// Virtual address of staged writable data (`.data`, `.bss`).
+///
+/// The next free window above [`RODATA_BASE`] (staged images are small;
+/// like every other region pair, classification assumes no image reaches
+/// the next base). Bytes come from the object file at link time, with
+/// `.bss` zero-filled, and are fully initialized by construction. Stores
+/// to in-bounds addresses succeed and mutate the staged bytes.
+pub const DATA_BASE: i64 = 0x6_0000;
 
 /// Require natural alignment for multi-byte accesses.
 #[inline]
@@ -140,6 +149,8 @@ pub enum MemRegion {
     XdpMd,
     /// `[RODATA_BASE, …)` (length-checked on access, read-only).
     Rodata,
+    /// `[DATA_BASE, …)` (length-checked on access, writable).
+    Data,
     /// Outside every known region.
     Unknown,
 }
@@ -367,8 +378,9 @@ impl Default for StackMemory {
 ///
 /// Stack, optional packet buffer, XDP context, the map-value scratch area
 /// (written by `bpf_map_lookup_elem`, read by direct loads through the
-/// returned pointer), and staged read-only data (`.rodata`/`.data` from
-/// the object file, served by direct loads through linked addresses).
+/// returned pointer), staged read-only data (`.rodata`), and staged
+/// writable data (`.data`/`.bss`, served by direct loads and stores
+/// through linked addresses).
 #[derive(Debug, Clone)]
 pub struct MemoryView {
     stack: StackMemory,
@@ -378,6 +390,7 @@ pub struct MemoryView {
     xdp_md: [u8; XDP_MD_LEN],
     map_scratch: Vec<u8>,
     rodata: Option<Vec<u8>>,
+    data: Option<Vec<u8>>,
     align_checks: bool,
 }
 
@@ -393,6 +406,7 @@ impl Default for MemoryView {
             xdp_md: [0u8; XDP_MD_LEN],
             map_scratch: Vec::new(),
             rodata: None,
+            data: None,
             align_checks: true,
         }
     }
@@ -429,14 +443,16 @@ impl MemoryView {
     /// [`MemError::OutOfBounds`] past the latest lookup's value. Context
     /// addresses classify as [`MemRegion::XdpMd`]; past-the-struct reads
     /// report [`MemError::OutOfBounds`]. Data-shaped addresses classify as
-    /// [`MemRegion::Rodata`]; the access itself reports
-    /// [`MemError::OutOfBounds`] past the staged bytes (or with nothing
-    /// staged).
+    /// [`MemRegion::Rodata`] (read-only) or [`MemRegion::Data`]
+    /// (writable); the access itself reports [`MemError::OutOfBounds`]
+    /// past the staged bytes (or with nothing staged).
     #[must_use]
     #[inline]
     pub const fn classify(addr: i64) -> MemRegion {
         if addr >= STACK_REGION_LOW && addr <= STACK_BASE {
             MemRegion::Stack
+        } else if addr >= DATA_BASE {
+            MemRegion::Data
         } else if addr >= RODATA_BASE {
             MemRegion::Rodata
         } else if addr >= XDP_MD_BASE {
@@ -502,7 +518,7 @@ impl MemoryView {
         self.map_scratch.len()
     }
 
-    /// Stage read-only data (`.rodata`/`.data` from the object file).
+    /// Stage read-only data (`.rodata` from the object file).
     ///
     /// Called once at load time with the concatenated section bytes; the
     /// linker resolves data relocations against [`RODATA_BASE`] plus the
@@ -516,6 +532,22 @@ impl MemoryView {
     #[must_use]
     pub fn rodata_len(&self) -> usize {
         self.rodata.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Stage writable data (`.data`/`.bss` from the object file).
+    ///
+    /// Called once at load time with the concatenated section bytes; the
+    /// linker resolves data relocations against [`DATA_BASE`] plus the
+    /// section offset. Staged bytes are fully readable and writable (no
+    /// init bitmap); stores mutate the staged bytes in place.
+    pub fn set_data(&mut self, data: Vec<u8>) {
+        self.data = Some(data);
+    }
+
+    /// Length of the staged writable data (0 when nothing is staged).
+    #[must_use]
+    pub fn data_len(&self) -> usize {
+        self.data.as_ref().map_or(0, Vec::len)
     }
 
     /// Enable or disable natural-alignment enforcement.
@@ -559,6 +591,7 @@ impl MemoryView {
             MemRegion::MapScratch => self.scratch_load(addr, size),
             MemRegion::XdpMd => self.xdp_md_load(addr, size),
             MemRegion::Rodata => self.rodata_load(addr, size),
+            MemRegion::Data => self.data_load(addr, size),
             MemRegion::Unknown => Err(MemError::OutOfBounds { addr, size: size.bytes() }),
         }
     }
@@ -627,6 +660,15 @@ impl MemoryView {
             MemRegion::Rodata => {
                 let data = self.rodata.as_ref()?;
                 let off = addr.checked_sub(RODATA_BASE).and_then(|o| usize::try_from(o).ok())?;
+                let end = off.checked_add(len)?;
+                if end > data.len() {
+                    return None;
+                }
+                Some(data[off..end].to_vec())
+            }
+            MemRegion::Data => {
+                let data = self.data.as_ref()?;
+                let off = addr.checked_sub(DATA_BASE).and_then(|o| usize::try_from(o).ok())?;
                 let end = off.checked_add(len)?;
                 if end > data.len() {
                     return None;
@@ -718,11 +760,36 @@ impl MemoryView {
         Ok(v)
     }
 
+    /// Writable data load: same bounds-then-alignment order as
+    /// [`rodata_load`](Self::rodata_load). Staged bytes are fully
+    /// initialized; unstaged (no `set_data` yet) reads are
+    /// [`MemError::OutOfBounds`].
+    fn data_load(&self, addr: i64, size: MemSize) -> Result<i64, MemError> {
+        let width = usize::from(size.bytes());
+        let data =
+            self.data.as_ref().ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        let off = addr
+            .checked_sub(DATA_BASE)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o.checked_add(width).is_some_and(|end| end <= data.len()))
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+
+        let mut v: i64 = 0;
+        for (i, b) in data[off..off + width].iter().enumerate() {
+            v |= i64::from(*b) << (8 * i);
+        }
+        Ok(v)
+    }
+
     /// Store the low `size` bytes of `value` at `addr`.
     ///
     /// Packet, `xdp_md`, and staged read-only data are read-only: stores
     /// there report [`MemError::OutOfBounds`]. Scratch memory is writable
-    /// (it models a kernel map value obtained through lookup). All other
+    /// (it models a kernel map value obtained through lookup), as is
+    /// staged writable data (it models mutable `.data`/`.bss`). All other
     /// error cases mirror [`load`](Self::load); a successful stack store
     /// marks the stack bytes initialized.
     ///
@@ -736,10 +803,33 @@ impl MemoryView {
                 self.stack.store(addr, size, value, self.align_checks, self.stack_base)
             }
             MemRegion::MapScratch => self.scratch_store(addr, size, value),
+            MemRegion::Data => self.data_store(addr, size, value),
             MemRegion::Packet | MemRegion::XdpMd | MemRegion::Rodata | MemRegion::Unknown => {
                 Err(MemError::OutOfBounds { addr, size: size.bytes() })
             }
         }
+    }
+
+    /// Writable-data store: same bounds-then-alignment order as the load
+    /// path, mutating the staged bytes in place.
+    fn data_store(&mut self, addr: i64, size: MemSize, value: i64) -> Result<(), MemError> {
+        let width = usize::from(size.bytes());
+        let len = self.data.as_ref().map_or(0, Vec::len);
+        let off = addr
+            .checked_sub(DATA_BASE)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o.checked_add(width).is_some_and(|end| end <= len))
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+
+        let le = value.to_le_bytes();
+        let Some(data) = self.data.as_mut() else {
+            return Err(MemError::OutOfBounds { addr, size: size.bytes() });
+        };
+        data[off..off + width].copy_from_slice(&le[..width]);
+        Ok(())
     }
 
     /// Scratch store: same bounds-then-alignment order as the load path.
@@ -888,6 +978,31 @@ mod tests {
         assert_matches!(mem.store(RODATA_BASE, MemSize::W, 0), Err(MemError::OutOfBounds { .. }));
         // Bulk path serves staged bytes too.
         assert_eq!(mem.load_bytes(RODATA_BASE + 4, 4).unwrap(), vec![0x14, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn writable_data_load_store() {
+        let mut mem = MemoryView::default();
+        assert_eq!(mem.data_len(), 0);
+        // Nothing staged: data-shaped accesses are out-of-bounds.
+        assert_matches!(mem.load(DATA_BASE, MemSize::B), Err(MemError::OutOfBounds { .. }));
+        assert_eq!(MemoryView::classify(DATA_BASE), MemRegion::Data);
+        mem.set_data(vec![0x0A, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00]);
+        assert_eq!(mem.data_len(), 8);
+        assert_eq!(mem.load(DATA_BASE, MemSize::W).unwrap(), 10);
+        // Bounds before alignment: straddling read faults OOB, not misaligned.
+        assert_matches!(mem.load(DATA_BASE + 6, MemSize::W), Err(MemError::OutOfBounds { .. }));
+        // In-range but unaligned.
+        assert_matches!(mem.load(DATA_BASE + 1, MemSize::W), Err(MemError::Misaligned { .. }));
+        // Writable data: in-bounds stores round-trip.
+        mem.store(DATA_BASE, MemSize::W, 42).unwrap();
+        assert_eq!(mem.load(DATA_BASE, MemSize::W).unwrap(), 42);
+        // Store past the bytes faults; the image is unchanged past the write.
+        assert_matches!(mem.store(DATA_BASE + 8, MemSize::B, 1), Err(MemError::OutOfBounds { .. }));
+        assert_matches!(mem.store(DATA_BASE + 7, MemSize::W, 1), Err(MemError::OutOfBounds { .. }));
+        assert_eq!(mem.load(DATA_BASE + 4, MemSize::W).unwrap(), 20);
+        // Bulk path serves staged bytes too.
+        assert_eq!(mem.load_bytes(DATA_BASE + 4, 4).unwrap(), vec![0x14, 0x00, 0x00, 0x00]);
     }
 
     #[test]

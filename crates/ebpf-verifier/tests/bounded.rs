@@ -95,6 +95,7 @@ fn loop_accepts_across_widening_thresholds() {
             maps: Vec::new(),
             packet_len: None,
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
         };

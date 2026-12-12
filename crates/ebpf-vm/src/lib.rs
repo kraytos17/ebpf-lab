@@ -39,8 +39,8 @@ use thiserror::Error;
 
 pub use maps::{MapDesc, MapError, MapStore, MapType};
 pub use memory::{
-    MAP_SCRATCH_BASE, MemError, MemRegion, MemoryView, PACKET_BASE, PacketBuffer, RODATA_BASE,
-    STACK_BASE, STACK_SIZE, XDP_MD_BASE, XDP_MD_LEN,
+    DATA_BASE, MAP_SCRATCH_BASE, MemError, MemRegion, MemoryView, PACKET_BASE, PacketBuffer,
+    RODATA_BASE, STACK_BASE, STACK_SIZE, XDP_MD_BASE, XDP_MD_LEN,
 };
 pub use xdp::{XdpAction, annotate_packet_load, parse_eth, parse_ipv4, run_xdp};
 
@@ -469,12 +469,23 @@ impl Vm {
         self.regs[Reg(1)] = XDP_MD_BASE;
     }
 
-    /// Stage read-only data (`.rodata`/`.data` from the object file).
+    /// Stage read-only data (`.rodata` from the object file).
     ///
     /// Called once at load time after linking; the linker resolves data
     /// relocations against [`RODATA_BASE`] plus the section offset.
     pub fn install_rodata(&mut self, data: Vec<u8>) {
         self.memory.set_rodata(data);
+    }
+
+    /// Stage writable data (`.data`/`.bss` from the object file).
+    ///
+    /// Called once at load time after linking; the linker resolves data
+    /// relocations against [`DATA_BASE`] plus the section offset. Runs
+    /// are one-shot, so kernel cross-invocation persistence of globals
+    /// is unobservable here — the staged bytes simply start from the
+    /// linked image on every run.
+    pub fn install_writable_data(&mut self, data: Vec<u8>) {
+        self.memory.set_data(data);
     }
 
     /// Stages linked subprogram call sites and lowers them to absolute targets.

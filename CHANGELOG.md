@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-elf`: capture `.bss` (zero-filled from the header size),
+  split writable `.data`/`.bss` from read-only `.rodata`, and normalize
+  variable-named data relocations to their section (folding `st_value`
+  into the placeholder immediate) before resolution.
+- `ebpf-vm`: writable data region at `DATA_BASE` (bounds before
+  alignment, in-bounds stores mutate the staged image).
+- `ebpf-verifier`: `MutDataPtr` with `writable_data_len` (region-checked
+  classification, loads, accepted in-bounds stores, arithmetic, and
+  trace rendering).
+- CLI: stage and thread writable data through `verify`, `run`, and
+  `xdp`; `inspect` marks writable sections; fixtures
+  `writable_data.o` (exit 42) and `bss_zero.o` (exit 0) with
+  verify/run/optimize pins.
 - `ebpf-elf`: parse BTF and resolve CO-RE relocations against target BTF;
   `run`, `verify`, and `xdp` accept `--target-btf` for relocatable programs.
 - `ebpf-elf`: link `R_BPF_64_32` pseudo-call relocations against captured

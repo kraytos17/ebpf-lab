@@ -60,6 +60,10 @@ pub struct VerifyConfig {
     /// staged: data loads reject with [`VerifyError::NoDataContext`]).
     /// Set from the object file's data sections at link time.
     pub data_len: Option<usize>,
+    /// Staged writable data length for bound checks (`None` = nothing
+    /// staged: writable loads and stores reject the same way). Set from
+    /// the object file's writable sections at link time.
+    pub writable_data_len: Option<usize>,
     /// Step budget for iteration-bound enforcement (`None` = provability
     /// only: loops need a proven trip count, but no numeric cap applies).
     /// The CLI passes its run budget here so acceptance implies termination
@@ -77,6 +81,7 @@ impl Default for VerifyConfig {
             maps: Vec::new(),
             packet_len: None,
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
         }
@@ -99,6 +104,7 @@ impl VerifyConfig {
             maps,
             packet_len: None,
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
         }
@@ -112,6 +118,7 @@ impl VerifyConfig {
             maps: Vec::new(),
             packet_len: Some(packet_len),
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
         }
@@ -125,6 +132,22 @@ impl VerifyConfig {
             maps: Vec::new(),
             packet_len: None,
             data_len: Some(data_len),
+            writable_data_len: None,
+            max_loop_steps: None,
+            call_sites: Vec::new(),
+        }
+    }
+
+    /// Config with default widening settings and a writable data length
+    /// installed.
+    #[must_use]
+    pub const fn with_writable_data_len(writable_data_len: usize) -> Self {
+        Self {
+            widening_threshold: 16,
+            maps: Vec::new(),
+            packet_len: None,
+            data_len: None,
+            writable_data_len: Some(writable_data_len),
             max_loop_steps: None,
             call_sites: Vec::new(),
         }
@@ -138,6 +161,7 @@ impl VerifyConfig {
             maps: Vec::new(),
             packet_len: None,
             data_len: None,
+            writable_data_len: None,
             max_loop_steps: Some(max_loop_steps),
             call_sites: Vec::new(),
         }
@@ -214,7 +238,8 @@ fn map_fd(state: &VerifierState, pc: usize) -> Result<Option<i64>, VerifyError> 
         | RegType::MaybeMapPtr { .. }
         | RegType::XdpMdPtr
         | RegType::PacketPtr { .. }
-        | RegType::DataPtr { .. } => Err(VerifyError::TypeMismatch {
+        | RegType::DataPtr { .. }
+        | RegType::MutDataPtr { .. } => Err(VerifyError::TypeMismatch {
             pc,
             register: 1,
             expected: "scalar file descriptor",
@@ -243,7 +268,8 @@ const fn map_value_fd(
         | RegType::StackPtr { .. }
         | RegType::XdpMdPtr
         | RegType::PacketPtr { .. }
-        | RegType::DataPtr { .. } => Ok(None),
+        | RegType::DataPtr { .. }
+        | RegType::MutDataPtr { .. } => Ok(None),
     }
 }
 
@@ -605,6 +631,7 @@ fn verify_from(
     });
 
     entry_state.data_len = config.data_len;
+    entry_state.writable_data_len = config.writable_data_len;
     states[entry] = Some(entry_state);
     // First-visit register snapshots for iteration-bound inference (see
     // `bound.rs`): the registers on a loop header's first arrival are
@@ -820,6 +847,7 @@ fn verify_subprogram_call(
     let mut entry = VerifierState::initial_with_maps(caller.maps.to_vec());
     entry.packet_len = caller.packet_len;
     entry.data_len = caller.data_len;
+    entry.writable_data_len = caller.writable_data_len;
     for (reg, ty) in caller.regs.iter().enumerate().take(6).skip(1) {
         entry.regs[reg] = ty.clone();
     }
@@ -1039,6 +1067,10 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                         state.regs[dst.index()] = RegType::DataPtr { offset };
                         return true;
                     }
+                    RegType::MutDataPtr { offset } => {
+                        state.regs[dst.index()] = RegType::MutDataPtr { offset };
+                        return true;
+                    }
                     RegType::XdpMdPtr => {
                         state.regs[dst.index()] = RegType::XdpMdPtr;
                         return true;
@@ -1073,43 +1105,33 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                     return true;
                 }
             }
-            if let RegType::PacketPtr { offset } = state.regs[dst.index()] {
-                let delta: Option<i64> = match src {
-                    Operand::Imm(v) => Some(i64::from(v)),
-                    Operand::Reg(r) => match state.regs[r.index()] {
-                        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => Some(lo),
-                        _ => None,
-                    },
+            // One delta serves every range-tracked pointer: the offset
+            // shift below only differs in the rebuilt variant.
+            let delta: Option<i64> = match src {
+                Operand::Imm(v) => Some(i64::from(v)),
+                Operand::Reg(r) => match state.regs[r.index()] {
+                    RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => Some(lo),
+                    _ => None,
+                },
+            };
+            if let Some(k) = delta {
+                let shifted = |offset: Range| match op {
+                    AluOp::Add => offset + Range::exact(k),
+                    _ => offset - Range::exact(k),
                 };
-                if let Some(k) = delta {
-                    let next = RegType::PacketPtr {
-                        offset: match op {
-                            AluOp::Add => offset + Range::exact(k),
-                            _ => offset - Range::exact(k),
-                        },
-                    };
-
-                    if !dst.is_frame_ptr() {
-                        state.regs[dst.index()] = next;
+                let next = match state.regs[dst.index()] {
+                    RegType::PacketPtr { offset } => {
+                        Some(RegType::PacketPtr { offset: shifted(offset) })
                     }
-                    return true;
-                }
-            }
-            if let RegType::DataPtr { offset } = state.regs[dst.index()] {
-                let delta: Option<i64> = match src {
-                    Operand::Imm(v) => Some(i64::from(v)),
-                    Operand::Reg(r) => match state.regs[r.index()] {
-                        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => Some(lo),
-                        _ => None,
-                    },
+                    RegType::DataPtr { offset } => {
+                        Some(RegType::DataPtr { offset: shifted(offset) })
+                    }
+                    RegType::MutDataPtr { offset } => {
+                        Some(RegType::MutDataPtr { offset: shifted(offset) })
+                    }
+                    _ => None,
                 };
-                if let Some(k) = delta {
-                    let next = RegType::DataPtr {
-                        offset: match op {
-                            AluOp::Add => offset + Range::exact(k),
-                            _ => offset - Range::exact(k),
-                        },
-                    };
+                if let Some(next) = next {
                     if !dst.is_frame_ptr() {
                         state.regs[dst.index()] = next;
                     }
@@ -1120,6 +1142,24 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
         }
         _ => false,
     }
+}
+
+/// Classify a wide immediate: a linked data address yields a data pointer
+/// of the matching region (`RODATA_BASE` read-only, `DATA_BASE`
+/// writable); every other immediate is a plain scalar. Each range check
+/// doubles as the length proof the bound checks below rely on.
+fn classify_linked_imm(state: &VerifierState, imm: i64) -> RegType {
+    let writable_ptr = state.writable_data_len.and_then(|len| {
+        let off = imm.checked_sub(ebpf_vm::memory::DATA_BASE)?;
+        let len_i64 = i64::try_from(len).ok()?;
+        (off >= 0 && off < len_i64).then(|| RegType::MutDataPtr { offset: Range::exact(off) })
+    });
+    let data_ptr = state.data_len.and_then(|len| {
+        let off = imm.checked_sub(ebpf_vm::memory::RODATA_BASE)?;
+        let len_i64 = i64::try_from(len).ok()?;
+        (off >= 0 && off < len_i64).then(|| RegType::DataPtr { offset: Range::exact(off) })
+    });
+    writable_ptr.or(data_ptr).unwrap_or_else(|| RegType::Scalar(Range::exact(imm)))
 }
 
 /// Check one instruction and transfer the abstract state.
@@ -1204,18 +1244,7 @@ fn check_and_transfer(
         }
         Insn::LoadImm64 { dst, imm } => {
             if !dst.is_frame_ptr() {
-                // A linked data address (staged at `RODATA_BASE`) yields a
-                // data pointer; every other immediate is a plain scalar.
-                // The range check doubles as the length proof the bound
-                // checks below rely on.
-                let data_ptr = state.data_len.and_then(|len| {
-                    let off = imm.checked_sub(ebpf_vm::memory::RODATA_BASE)?;
-                    let len_i64 = i64::try_from(len).ok()?;
-                    (off >= 0 && off < len_i64)
-                        .then(|| RegType::DataPtr { offset: Range::exact(off) })
-                });
-                state.regs[dst.index()] =
-                    data_ptr.unwrap_or_else(|| RegType::Scalar(Range::exact(*imm)));
+                state.regs[dst.index()] = classify_linked_imm(state, *imm);
             }
         }
         Insn::Load { size, dst, base, offset } => {
@@ -1240,7 +1269,12 @@ fn check_and_transfer(
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
             } else if let RegType::DataPtr { offset: base_off } = state.regs[base.index()] {
-                check_data_bounds(state, base_off, *offset, *size, pc)?;
+                check_data_bounds(state, base_off, *offset, *size, pc, state.data_len)?;
+                if !dst.is_frame_ptr() {
+                    state.regs[dst.index()] = RegType::Scalar(Range::Top);
+                }
+            } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
+                check_data_bounds(state, base_off, *offset, *size, pc, state.writable_data_len)?;
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
@@ -1267,14 +1301,19 @@ fn check_and_transfer(
                 // Scratch is always readable/writable; the descriptor
                 // bounds the access and alignment still matches the VM.
                 check_map_value_bounds(state, fd, *offset, *size, pc)?;
+            } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
+                // Staged writable data accepts in-bounds stores (bounds
+                // before alignment, same priority as the VM); the image
+                // stays fully initialized, so no init marking is needed.
+                check_data_bounds(state, base_off, *offset, *size, pc, state.writable_data_len)?;
             } else if matches!(
                 state.regs[base.index()],
                 RegType::XdpMdPtr | RegType::PacketPtr { .. } | RegType::DataPtr { .. }
             ) {
-                // Packet, context, and staged data are read-only: the VM
-                // faults every store there, so the verifier rejects with
-                // the matching bound (bounds before alignment, same
-                // priority).
+                // Packet, context, and staged read-only data are
+                // read-only: the VM faults every store there, so the
+                // verifier rejects with the matching bound (bounds before
+                // alignment, same priority).
                 return Err(store_readonly_error(state, *base, *offset, *size, pc));
             } else {
                 let (_, lo, hi) = check_mem_access(state, *base, *offset, *size, pc)?;
@@ -1576,13 +1615,14 @@ fn store_readonly_error(
 /// conservative like [`check_packet_bounds`]: multi-byte accesses
 /// require an exact aligned offset.
 fn check_data_bounds(
-    state: &VerifierState,
+    _state: &VerifierState,
     base_off: Range,
     offset: i16,
     size: MemSize,
     pc: usize,
+    len: Option<usize>,
 ) -> Result<(), VerifyError> {
-    let Some(len) = state.data_len else {
+    let Some(len) = len else {
         return Err(VerifyError::NoDataContext { pc });
     };
     if matches!(base_off, Range::Bottom) {
@@ -1732,6 +1772,12 @@ const fn ensure_stack_ptr(state: &VerifierState, r: Reg, pc: usize) -> Result<()
             expected: "stack pointer",
             found: "data pointer",
         }),
+        RegType::MutDataPtr { .. } => Err(VerifyError::TypeMismatch {
+            pc,
+            register: r.0,
+            expected: "stack pointer",
+            found: "writable data pointer",
+        }),
     }
 }
 
@@ -1767,7 +1813,8 @@ impl RegType {
             | Self::MaybeMapPtr { .. }
             | Self::XdpMdPtr
             | Self::PacketPtr { .. }
-            | Self::DataPtr { .. } => Range::Top,
+            | Self::DataPtr { .. }
+            | Self::MutDataPtr { .. } => Range::Top,
             Self::NotInit => Range::Bottom,
         }
     }
@@ -2115,6 +2162,69 @@ mod tests {
         let or = Insn::Alu { width: Width::B64, op: AluOp::Or, dst: Reg(2), src: Operand::Imm(4) };
         super::check_and_transfer(0, &or, &mut state, helpers).unwrap();
         assert_eq!(state.regs[2], RegType::Scalar(Range::Top));
+    }
+
+    /// Writable-pointer transfer coverage: linked immediates classify by
+    /// region, in-bounds stores accept, and bounds reject past the
+    /// writable length (never the read-only one).
+    #[test]
+    fn writable_data_transfers() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{MemSize, Reg};
+        use ebpf_vm::memory::DATA_BASE;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut state = VerifierState::initial();
+        state.writable_data_len = Some(16);
+
+        // Linked writable immediate yields an exact mutable pointer …
+        let ld = Insn::LoadImm64 { dst: Reg(1), imm: DATA_BASE + 4 };
+        super::check_and_transfer(0, &ld, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[1], RegType::MutDataPtr { offset: Range::Interval { lo: 4, hi: 4 } });
+        // … outside the staged length it stays a scalar …
+        let ld = Insn::LoadImm64 { dst: Reg(1), imm: DATA_BASE + 64 };
+        super::check_and_transfer(0, &ld, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[1], RegType::Scalar(Range::exact(DATA_BASE + 64)));
+        // … and without staged writable data every immediate is a scalar.
+        state.writable_data_len = None;
+        let ld = Insn::LoadImm64 { dst: Reg(1), imm: DATA_BASE };
+        super::check_and_transfer(0, &ld, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[1], RegType::Scalar(Range::exact(DATA_BASE)));
+        state.writable_data_len = Some(16);
+
+        // In-bounds store accepts (no init marking needed: the image is
+        // fully initialized by construction) …
+        state.regs[1] = RegType::MutDataPtr { offset: Range::exact(0) };
+        let store = Insn::Store {
+            size: MemSize::W,
+            base: Reg(1),
+            offset: 0,
+            src: ebpf_isa::Operand::Imm(0),
+        };
+        super::check_and_transfer(0, &store, &mut state, helpers).unwrap();
+        // … past-the-end rejects with the writable length …
+        let store = Insn::Store {
+            size: MemSize::W,
+            base: Reg(1),
+            offset: 14,
+            src: ebpf_isa::Operand::Imm(0),
+        };
+        assert_eq!(
+            super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
+            VerifyError::DataOutOfBounds { pc: 0, offset: 14, size: 4, data_len: 16 }
+        );
+        // … and without staged data the same store names the missing context.
+        state.writable_data_len = None;
+        let store = Insn::Store {
+            size: MemSize::W,
+            base: Reg(1),
+            offset: 0,
+            src: ebpf_isa::Operand::Imm(0),
+        };
+        assert_eq!(
+            super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
+            VerifyError::NoDataContext { pc: 0 }
+        );
     }
 
     #[test]

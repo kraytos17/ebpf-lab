@@ -360,13 +360,48 @@ fn xdp_rodata_exit_value() {
 
 #[test]
 fn inspect_lists_mutable_data_sections() {
-    // Writable in ELF (`WA`), staged read-only by the lab: the listing
-    // names the section, not its permissions.
+    // Writable in ELF (`WA`), staged writable by the lab: the listing
+    // marks the section's staged permissions.
     let out = run_ok(&["inspect", &fixture("data_lookup.o").to_string_lossy()]);
     assert!(out.contains("Relocations: 1"), "count: {out}");
     assert!(out.contains(".data"), "symbol: {out}");
     assert!(out.contains("Data sections: 1"), "sections: {out}");
-    assert!(out.contains("data .data (16 bytes)"), "listing: {out}");
+    assert!(out.contains("data .data (16 bytes, writable)"), "listing: {out}");
+}
+
+#[test]
+fn verify_and_run_writable_data() {
+    // `counter = 41; counter += 1` round-trips through staged `.data`.
+    let out = run_ok(&["verify", &fixture("writable_data.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("writable_data.o").to_string_lossy()]);
+    assert!(out.contains("exit: 42"), "out: {out}");
+}
+
+#[test]
+fn verify_and_run_bss_zero() {
+    // Uninitialized statics read zero from zero-filled `.bss`.
+    let out = run_ok(&["verify", &fixture("bss_zero.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("bss_zero.o").to_string_lossy()]);
+    assert!(out.contains("exit: 0"), "out: {out}");
+}
+
+#[test]
+fn optimize_writable_data_keeps_stores() {
+    // Stores are opaque to the optimizer: the roundtrip survives, only
+    // the `optimized:` line is pinned (running the flat output
+    // standalone has no staged image to link).
+    let out_path = temp_out("writable_links");
+    let out = run_ok(&[
+        "optimize",
+        &fixture("writable_data.o").to_string_lossy(),
+        "-o",
+        &out_path.to_string_lossy(),
+    ]);
+    assert!(out.contains("optimized:"), "out: {out}");
+    let dis = run_ok(&["disasm", &out_path.to_string_lossy()]);
+    assert!(dis.contains("*(w *)"), "store survives: {dis}");
 }
 
 #[test]

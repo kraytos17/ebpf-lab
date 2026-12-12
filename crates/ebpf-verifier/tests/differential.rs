@@ -192,6 +192,48 @@ fn data_fixtures_verify_and_run_memory_clean() {
 }
 
 #[test]
+fn writable_data_fixtures_verify_and_run_memory_clean() {
+    // Same oracle shape over staged writable data: a linked store/load
+    // roundtrip verifies and runs with the stored value, while the same
+    // store past the staged bytes rejects and faults in agreement.
+    use ebpf_isa::{Insn, MemSize, Operand, Reg};
+    let base = ebpf_vm::DATA_BASE;
+    let data: Vec<u8> = [10u32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let program = || {
+        vec![
+            Insn::LoadImm64 { dst: Reg(1), imm: base },
+            Insn::Store { size: MemSize::W, base: Reg(1), offset: 8, src: Operand::Imm(99) },
+            Insn::Load { size: MemSize::W, dst: Reg(0), base: Reg(1), offset: 8 },
+            Insn::Exit,
+        ]
+    };
+    let config = ebpf_verifier::VerifyConfig::with_writable_data_len(data.len());
+    let insns = program();
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    ebpf_verifier::verify_with_config(&insns, &cfg, &config).expect("writable roundtrip verifies");
+    let mut vm = Vm::new(program());
+    vm.install_writable_data(data.clone());
+    assert_eq!(vm.run(10_000).unwrap(), 99);
+
+    // Past-the-bytes store: verifier and VM agree on the fault.
+    let insns = vec![
+        Insn::LoadImm64 { dst: Reg(1), imm: base },
+        Insn::Store { size: MemSize::W, base: Reg(1), offset: 16, src: Operand::Imm(99) },
+        Insn::Exit,
+    ];
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    let err = ebpf_verifier::verify_with_config(&insns, &cfg, &config).unwrap_err();
+    assert!(
+        matches!(err, ebpf_verifier::VerifyError::DataOutOfBounds { .. }),
+        "unexpected verdict {err}"
+    );
+    let mut vm = Vm::new(insns);
+    vm.install_writable_data(data);
+    let err = vm.run(10_000).unwrap_err();
+    assert_matches!(err, VmError::Memory(_), "unexpected runtime {err}");
+}
+
+#[test]
 fn rejected_xdp_fixtures_agree_with_vm() {
     // Every rejected XDP program faults (or would fault) in the VM with
     // the memory error its verifier diagnostic names.

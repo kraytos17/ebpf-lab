@@ -321,6 +321,16 @@ pub enum RegType {
         /// Byte offset from the staged data start.
         offset: Range,
     },
+    /// Pointer into staged writable data at `DATA_BASE + offset`.
+    ///
+    /// Same discipline as [`RegType::DataPtr`], bound by the writable
+    /// length instead. The two regions share offset zero, so one type
+    /// cannot serve both — stores accept through this variant and
+    /// reject through [`RegType::DataPtr`].
+    MutDataPtr {
+        /// Byte offset from the staged writable start.
+        offset: Range,
+    },
 }
 
 impl RegType {
@@ -362,6 +372,9 @@ impl RegType {
             (Self::DataPtr { offset: o1 }, Self::DataPtr { offset: o2 }) => {
                 Self::DataPtr { offset: o1.join(*o2) }
             }
+            (Self::MutDataPtr { offset: o1 }, Self::MutDataPtr { offset: o2 }) => {
+                Self::MutDataPtr { offset: o1.join(*o2) }
+            }
             _ => Self::Scalar(Range::Top),
         }
     }
@@ -393,6 +406,7 @@ impl fmt::Display for RegType {
             Self::XdpMdPtr => f.write_str("xdp_md"),
             Self::PacketPtr { offset } => write!(f, "pkt+{offset}"),
             Self::DataPtr { offset } => write!(f, "dat+{offset}"),
+            Self::MutDataPtr { offset } => write!(f, "mdat+{offset}"),
         }
     }
 }
@@ -448,6 +462,10 @@ pub struct VerifierState {
     /// staged: data loads reject). Immutable configuration, shared like
     /// `packet_len` (joins keep it when both sides agree).
     pub data_len: Option<usize>,
+    /// Staged writable data length for bound checks (`None` = nothing
+    /// staged: writable loads and stores reject). Same discipline as
+    /// `data_len`.
+    pub writable_data_len: Option<usize>,
 }
 
 impl VerifierState {
@@ -462,7 +480,14 @@ impl VerifierState {
     pub fn initial_with_maps(maps: Vec<Option<MapDesc>>) -> Self {
         let mut regs = array::from_fn(|_| RegType::NotInit);
         regs[10] = RegType::StackPtr { offset: 0 };
-        Self { regs, stack_init: [0u64; 8], maps: maps.into(), packet_len: None, data_len: None }
+        Self {
+            regs,
+            stack_init: [0u64; 8],
+            maps: maps.into(),
+            packet_len: None,
+            data_len: None,
+            writable_data_len: None,
+        }
     }
 
     /// XDP entry state: `r1` is the `xdp_md` context pointer, `r10` the
@@ -473,7 +498,14 @@ impl VerifierState {
         let mut regs = array::from_fn(|_| RegType::NotInit);
         regs[1] = RegType::XdpMdPtr;
         regs[10] = RegType::StackPtr { offset: 0 };
-        Self { regs, stack_init: [0u64; 8], maps: maps.into(), packet_len, data_len: None }
+        Self {
+            regs,
+            stack_init: [0u64; 8],
+            maps: maps.into(),
+            packet_len,
+            data_len: None,
+            writable_data_len: None,
+        }
     }
 
     /// Set one byte in the `stack_init` bitset.
@@ -541,7 +573,9 @@ impl VerifierState {
         let maps = Self::join_maps(&a.maps, &b.maps);
         let packet_len = if a.packet_len == b.packet_len { a.packet_len } else { None };
         let data_len = if a.data_len == b.data_len { a.data_len } else { None };
-        Self { regs, stack_init, maps, packet_len, data_len }
+        let writable_data_len =
+            if a.writable_data_len == b.writable_data_len { a.writable_data_len } else { None };
+        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len }
     }
 
     /// Widen two states at a loop header: widen each scalar register,
@@ -557,6 +591,9 @@ impl VerifierState {
             (RegType::DataPtr { offset: o1 }, RegType::DataPtr { offset: o2 }) => {
                 RegType::DataPtr { offset: o1.widen(*o2) }
             }
+            (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
+                RegType::MutDataPtr { offset: o1.widen(*o2) }
+            }
             _ => RegType::join(&old.regs[i], &new.regs[i]),
         });
 
@@ -564,7 +601,12 @@ impl VerifierState {
         let maps = Self::join_maps(&old.maps, &new.maps);
         let packet_len = if old.packet_len == new.packet_len { old.packet_len } else { None };
         let data_len = if old.data_len == new.data_len { old.data_len } else { None };
-        Self { regs, stack_init, maps, packet_len, data_len }
+        let writable_data_len = if old.writable_data_len == new.writable_data_len {
+            old.writable_data_len
+        } else {
+            None
+        };
+        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len }
     }
 
     /// Join `other` into `self` in place. Returns true if anything changed.
@@ -597,6 +639,10 @@ impl VerifierState {
             self.data_len = None;
             changed = true;
         }
+        if self.writable_data_len != other.writable_data_len && self.writable_data_len.is_some() {
+            self.writable_data_len = None;
+            changed = true;
+        }
         changed
     }
 
@@ -615,6 +661,9 @@ impl VerifierState {
                 }
                 (RegType::DataPtr { offset: o1 }, RegType::DataPtr { offset: o2 }) => {
                     RegType::DataPtr { offset: o1.widen(*o2) }
+                }
+                (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
+                    RegType::MutDataPtr { offset: o1.widen(*o2) }
                 }
                 _ => RegType::join(a, b),
             };
@@ -639,6 +688,10 @@ impl VerifierState {
         if self.data_len != other.data_len && self.data_len.is_some() {
             // Same immutable-configuration discipline as `packet_len`.
             self.data_len = None;
+            changed = true;
+        }
+        if self.writable_data_len != other.writable_data_len && self.writable_data_len.is_some() {
+            self.writable_data_len = None;
             changed = true;
         }
         changed

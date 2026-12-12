@@ -66,6 +66,7 @@ fuzz_target!(|data: &[u8]| {
         // Split coverage across both entry modes (see header note).
         packet_len: data.first().is_some_and(|b| b % 2 == 0).then_some(64),
         data_len: None,
+        writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
     };
