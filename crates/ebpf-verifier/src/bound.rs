@@ -66,7 +66,8 @@ pub fn enforce_loop_bounds(
     snapshots: &[Option<[RegType; 11]>],
     max_steps: Option<u64>,
 ) -> Result<Vec<LoopBound>, VerifyError> {
-    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, cfg.entry, None)
+    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, cfg.entry, None, &[], &[])
+        .map(|(bounds, _)| bounds)
 }
 
 /// Enforces only the natural loops owned by one linked subprogram entry.
@@ -133,6 +134,7 @@ fn enforce_loop_bounds_inner(
             loop_desc.body.iter().all(|node| owners.get(node.index()) == Some(&entry_pc))
         });
     }
+
     // Inner-first: strictly smaller bodies solve before the bodies that
     // contain them, so enclosing totals can substitute inner ones (the
     // `totals[j]` lookup below always hits — failure returns early).
@@ -162,7 +164,81 @@ fn enforce_loop_bounds_inner(
 
     // Deterministic diagnostics: ascending (header, latch).
     out.sort_by_key(|b| (b.header.index(), b.latch.index()));
-    Ok(out)
+    let total = invocation_total(cfg, &loops, &totals, &calls, costs, owner, entry)?;
+    Ok((out, total))
+}
+
+/// Full invocation cost of one subprogram entry: straight owned blocks
+/// plus each top-level loop's proven total (same len-plus-superset
+/// idiom `loop_total` uses, so nested loops fold into their outer
+/// total exactly once; sibling loops sharing a header each contribute
+/// — over-count, sound). Body calls ride inside their loop totals, so
+/// only straight blocks add call costs here.
+#[allow(clippy::too_many_arguments)]
+fn invocation_total(
+    cfg: &Cfg,
+    loops: &[NaturalLoop],
+    totals: &[Option<u128>],
+    calls: &[(usize, usize)],
+    costs: &[(usize, u64)],
+    owner: Option<(usize, &[usize])>,
+    entry: NodeIndex,
+) -> Result<u64, VerifyError> {
+    let mut total: u128 = 0;
+    for node in cfg.graph.node_indices() {
+        if let Some((entry_pc, owners)) = owner
+            && owners.get(node.index()) != Some(&entry_pc)
+        {
+            continue;
+        }
+
+        let mut substituted = false;
+        for (j, bound) in loops.iter().enumerate() {
+            if bound.header != node {
+                continue;
+            }
+            let nested = loops.iter().any(|other| {
+                other.header != bound.header
+                    && other.body.len() > bound.body.len()
+                    && other.body.is_superset(&bound.body)
+            });
+            if nested {
+                continue;
+            }
+
+            substituted = true;
+            total = total.saturating_add(totals[j].unwrap_or_else(|| block_len(cfg, node)));
+        }
+        if substituted {
+            continue;
+        }
+        // Covered by some loop body (headers handled above): already
+        // accounted in that loop's total, so counting straight steps
+        // again would double-count. Skipping keeps every dynamic
+        // instruction counted exactly once per straight pass.
+        if loops.iter().any(|bound| bound.body.contains(&node)) {
+            continue;
+        }
+
+        let mut contrib = block_len(cfg, node);
+        for &(site, target) in calls {
+            if cfg.block_at(ebpf_cfg::Pc(site)) != node {
+                continue;
+            }
+            // The call slot's own dispatch step is already in
+            // `block_len`; add the callee's full invocation cost
+            // on top (no subtraction — the callee total starts
+            // past the dispatch).
+            let Some((_, callee)) = costs.iter().find(|(entry, _)| *entry == target) else {
+                return Err(VerifyError::UnboundedLoop { pc: site });
+            };
+            contrib = contrib.saturating_add(u128::from(*callee));
+        }
+        total = total.saturating_add(contrib);
+    }
+
+    let entry_pc = owner.map_or(cfg.graph[entry].start.0, |(pc, _)| pc);
+    u64::try_from(total).map_err(|_| unbounded_at(entry_pc, "invocation cost overflows"))
 }
 
 /// Resolves a call site to its callee entry: the linked absolute target.
@@ -281,6 +357,22 @@ fn loop_total(
                 && inner.header == *node
         });
 
+        // Calls in this block cost their callee's full invocation. The
+        // call slot's own dispatch step stays in the straight length;
+        // the callee total starts past it. Inner-loop headers skip this:
+        // their substituted total already carries their calls.
+        let mut call_extra: u128 = 0;
+        if inner.is_none() {
+            for &(site, target) in calls {
+                if cfg.block_at(ebpf_cfg::Pc(site)) != *node {
+                    continue;
+                }
+                let Some((_, callee)) = costs.iter().find(|(entry, _)| *entry == target) else {
+                    return Err(VerifyError::UnboundedLoop { pc: site });
+                };
+                call_extra = call_extra.saturating_add(u128::from(*callee));
+            }
+        }
         body += match inner {
             Some((j, _)) => totals[j].unwrap_or_else(|| block_len(cfg, *node)),
             None => block_len(cfg, *node).saturating_add(call_extra),
@@ -830,6 +922,131 @@ mod tests {
         assert_eq!(
             enforce_loop_bounds(&cfg, &insns, &snapshots, None).unwrap_err(),
             VerifyError::UnboundedLoop { pc: 1 }
+        );
+    }
+
+    /// Main loop with a straight-line call: trips × (body + callee).
+    /// Entry totals add setup, loop, and exit on top.
+    #[test]
+    fn call_in_loop_body_composes_callee_cost() {
+        // Main (entry 0): `r6 = 0; call 5; r6 += 1; jlt r6,3,back`.
+        // Callee (entry 5): `r0 = 0; exit` (2 straight steps).
+        let insns = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(6), src: Operand::Imm(0) },
+            Insn::Call { func: 5 },
+            add(Reg(6), 1),
+            jlt(Reg(6), 3, -3),
+            exit(),
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            exit(),
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let mut owners = vec![0usize; cfg.graph.node_count()];
+        for node in cfg.graph.node_indices() {
+            if cfg.graph[node].start.0 >= 5 {
+                owners[node.index()] = 5;
+            }
+        }
+        let snapshots = snaps(&cfg, Reg(6), Range::exact(0));
+        let costs = [(5usize, 2u64)];
+        let (bounds, total) =
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &costs)
+                .unwrap();
+        assert_eq!(bounds.len(), 1);
+        // 4 trips × (3 body slots + 2 callee steps).
+        assert_eq!((bounds[0].trips, bounds[0].steps), (4, 20));
+        // Setup (1) + loop (20) + exit (1).
+        assert_eq!(total, 22);
+        // Callee entry alone: no loops, straight cost 2.
+        let (bounds, total) =
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 5, &owners, &[], &[])
+                .unwrap();
+        assert!(matches!(bounds.as_slice(), []));
+        assert_eq!(total, 2);
+    }
+
+    /// A looping callee contributes its proven total per outer visit.
+    #[test]
+    fn looping_callee_composes_proven_total() {
+        // Main (entry 0): `r7 = 0; call 5; r7 += 1; jlt r7,2,back`.
+        // Callee (entry 5): `r6 = 0; r6 += 1; jlt r6,2,back` loop
+        // (3 trips × 2 body, plus 1 setup and 2 exit insns = 9).
+        let insns = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(7), src: Operand::Imm(0) },
+            Insn::Call { func: 5 },
+            add(Reg(7), 1),
+            jlt(Reg(7), 2, -3),
+            exit(),
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(6), src: Operand::Imm(0) },
+            add(Reg(6), 1),
+            jlt(Reg(6), 2, -2),
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            exit(),
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let mut owners = vec![0usize; cfg.graph.node_count()];
+        for node in cfg.graph.node_indices() {
+            if cfg.graph[node].start.0 >= 5 {
+                owners[node.index()] = 5;
+            }
+        }
+        // Per-entry counter inits: r7 for main blocks, r6 for the callee.
+        // (The shared-Register units of `snaps` cannot express this.)
+        let mut snapshots = vec![None; cfg.graph.node_count()];
+        for node in cfg.graph.node_indices() {
+            let mut regs = std::array::from_fn(|_| RegType::NotInit);
+            let counter = if owners[node.index()] == 0 { Reg(7) } else { Reg(6) };
+            regs[counter.index()] = RegType::Scalar(Range::exact(0));
+            snapshots[node.index()] = Some(regs);
+        }
+        let (bounds, total) =
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 5, &owners, &[], &[])
+                .unwrap();
+        assert_eq!(bounds.len(), 1);
+        assert_eq!((bounds[0].trips, bounds[0].steps), (3, 6));
+        assert_eq!(total, 9);
+        let costs = [(5usize, total)];
+        let (bounds, total) =
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &costs)
+                .unwrap();
+        assert_eq!(bounds.len(), 1);
+        // 3 trips × (3 body slots + 9 callee steps).
+        assert_eq!((bounds[0].trips, bounds[0].steps), (3, 36));
+        // Setup (1) + loop (36) + exit (1).
+        assert_eq!(total, 38);
+    }
+
+    /// Missing or misplaced call targets fail closed at the site.
+    #[test]
+    fn unplaceable_call_site_fails_closed() {
+        let insns = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(6), src: Operand::Imm(0) },
+            Insn::Call { func: 5 },
+            add(Reg(6), 1),
+            jlt(Reg(6), 3, -3),
+            exit(),
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            exit(),
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let mut owners = vec![0usize; cfg.graph.node_count()];
+        for node in cfg.graph.node_indices() {
+            if cfg.graph[node].start.0 >= 5 {
+                owners[node.index()] = 5;
+            }
+        }
+        let snapshots = snaps(&cfg, Reg(6), Range::exact(0));
+        // No total staged for the callee: fail at the call site.
+        assert_eq!(
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &[])
+                .unwrap_err(),
+            VerifyError::UnboundedLoop { pc: 1 }
+        );
+        // Not a call at all: fail at the site.
+        assert_eq!(
+            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[0], &[])
+                .unwrap_err(),
+            VerifyError::UnboundedLoop { pc: 0 }
         );
     }
 
