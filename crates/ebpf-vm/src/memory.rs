@@ -474,7 +474,6 @@ impl MemoryView {
     pub fn set_packet(&mut self, packet: PacketBuffer) {
         let len = packet.len();
         self.packet = Some(packet);
-
         let data = PACKET_BASE;
         let end = PACKET_BASE.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
         // `PACKET_BASE` plus real-packet lengths always fit `u32`
@@ -828,6 +827,7 @@ impl MemoryView {
         let Some(data) = self.data.as_mut() else {
             return Err(MemError::OutOfBounds { addr, size: size.bytes() });
         };
+
         data[off..off + width].copy_from_slice(&le[..width]);
         Ok(())
     }

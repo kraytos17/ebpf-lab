@@ -344,6 +344,7 @@ fn data_table(prog: &ebpf_elf::ElfProgram) -> HashMap<String, (i64, usize)> {
         table.insert(section.name.clone(), (base, section.bytes.len()));
         base = base.saturating_add(i64::try_from(section.bytes.len()).unwrap_or(i64::MAX));
     }
+
     base = ebpf_vm::DATA_BASE;
     for section in &prog.writable_data_sections {
         table.insert(section.name.clone(), (base, section.bytes.len()));
@@ -484,7 +485,6 @@ fn cmd_verify(
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
     };
-
     for prog in &load_decoded_with_maps(path, &descs, link.target_btf)? {
         // Staged data length rides per program (sections live on the
         // metadata, not the flags); empty means unstaged (`None`).
@@ -505,7 +505,6 @@ fn cmd_verify(
         } else {
             ebpf_verifier::verify_with_config(insns, &cfg, &config)
         };
-
         match outcome {
             Ok(result) => {
                 if trace {
@@ -542,7 +541,6 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
     } else {
         ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
     };
-
     for prog in programs {
         // Stage linked data before execution (empty when the object
         // carries no data sections).
@@ -633,7 +631,6 @@ fn cmd_xdp(
     } else {
         ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
     };
-
     for prog in load_decoded_with_maps(path, &config.maps, link.target_btf)? {
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);

@@ -725,6 +725,7 @@ fn verify_from(
                 });
             }
         }
+
         // Propagate to successor blocks. All but the last edge refine a
         // clone of the block-exit state; the last edge takes ownership of
         // `current` outright (the refined register is read from `out`
@@ -1032,7 +1033,6 @@ fn merge_successor(
             } else {
                 existing.join_assign(&incoming)
             };
-
             if changed {
                 ctx.states_gen[block] = ctx.states_gen[block].wrapping_add(1);
                 ctx.worklist.push(target);
@@ -1527,7 +1527,6 @@ fn check_packet_bounds(
         size: size.bytes(),
         packet_len: len,
     };
-
     let (lo, hi) = match base_off {
         Range::Interval { lo, hi } => (lo, hi),
         Range::Top => (i64::MIN, i64::MAX),
@@ -1636,7 +1635,6 @@ fn check_data_bounds(
         size: size.bytes(),
         data_len: len,
     };
-
     let (lo, hi) = match base_off {
         Range::Interval { lo, hi } => (lo, hi),
         Range::Top => (i64::MIN, i64::MAX),
@@ -1712,6 +1710,7 @@ fn byte_range(
     if i64::from(start) < -bytes || i64::from(end) > 0 {
         return Err(VerifyError::StackOverflow { pc });
     }
+
     // start ∈ [-512, -1], end ∈ [start + 1, 0]: both shifts stay ≥ 0,
     // so these conversions cannot fail in practice; `map_err` keeps
     // them total regardless.

@@ -1434,6 +1434,7 @@ fn fold_symbol_value(prog_bytes: &mut [u8], offset: u64, value: u64) -> bool {
     else {
         return false;
     };
+
     let le = sum.to_le_bytes();
     prog_bytes[first + 4..first + 8].copy_from_slice(&le[..4]);
     prog_bytes[first + 12..first + 16].copy_from_slice(&le[4..]);
