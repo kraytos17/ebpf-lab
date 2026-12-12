@@ -37,6 +37,7 @@ fn test_maps() -> Vec<ebpf_verifier::MapDesc> {
             max_entries: 16,
             initial: std::collections::BTreeMap::new(),
             name: None,
+            btf_value: None,
         },
         ebpf_verifier::MapDesc {
             fd: 2,
@@ -46,6 +47,7 @@ fn test_maps() -> Vec<ebpf_verifier::MapDesc> {
             max_entries: 16,
             initial: std::collections::BTreeMap::new(),
             name: None,
+            btf_value: None,
         },
     ]
 }

@@ -1442,6 +1442,26 @@ fn check_map_value_bounds(
     if end > desc.value_size {
         return Err(out_of_bounds());
     }
+    // BTF member containment runs in the bounds phase (before the
+    // alignment check below): when a layout is staged and the access
+    // is not whole-value, some member must contain it. Unions satisfy
+    // this through overlap, nested structs through the outer member —
+    // any cross-boundary access fails every top member, no recursion.
+    if let Some(layout) = desc.btf_value.as_ref()
+        && !layout.members.is_empty()
+        && (start != 0 || width != desc.value_size)
+        && !layout.members.iter().any(|member| {
+            member.offset <= start && end <= member.offset.saturating_add(member.size)
+        })
+    {
+        return Err(VerifyError::MapMemberOutOfBounds {
+            pc,
+            fd,
+            offset: i32::from(offset),
+            size: size.bytes(),
+            value_size: desc.value_size,
+        });
+    }
     check_map_align(offset, size, pc)
 }
 
@@ -2186,6 +2206,77 @@ mod tests {
         let or = Insn::Alu { width: Width::B64, op: AluOp::Or, dst: Reg(2), src: Operand::Imm(4) };
         super::check_and_transfer(0, &or, &mut state, helpers).unwrap();
         assert_eq!(state.regs[2], RegType::Scalar(Range::Top));
+    }
+
+    /// BTF member containment: an access wholly inside one member
+    /// verifies, a cross-member access fails with the member
+    /// variant (even though it fits `value_size`), and a whole-value
+    /// access always passes. Past-the-value stays the old variant.
+    #[test]
+    fn btf_member_bounds() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Operand, Reg};
+
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 4 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let desc = |layout: Option<BtfValueLayout>| ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: layout,
+        };
+        let state = VerifierState::initial_with_maps(vec![None, Some(desc(Some(layout)))]);
+        // Inside member `a`: fine.
+        super::check_map_value_bounds(&state, 1, 0, MemSize::W, 0).unwrap();
+        // Straddling `a`/`b`: member error, not whole-value-OK.
+        assert_eq!(
+            super::check_map_value_bounds(&state, 1, 2, MemSize::W, 0).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
+        // Whole value (memset shape): always passes.
+        super::check_map_value_bounds(&state, 1, 0, MemSize::Dw, 0).unwrap();
+        // Past the value entirely: the old variant, unchanged.
+        assert_eq!(
+            super::check_map_value_bounds(&state, 1, 8, MemSize::W, 0).unwrap_err(),
+            VerifyError::MapValueOutOfBounds { pc: 0, fd: 1, offset: 8, size: 4, value_size: 8 }
+        );
+        // No staged layout: whole-value bounds pass (alignment still
+        // applies, proving the fallback reached the alignment stage).
+        let mut plain = VerifierState::initial_with_maps(vec![None, Some(desc(None))]);
+        plain.regs[1] = RegType::MapPtr { fd: 1 };
+        assert!(matches!(
+            super::check_map_value_bounds(&plain, 1, 2, MemSize::W, 0),
+            Err(VerifyError::MisalignedAccess { .. })
+        ));
+        // The store path funnels through the same check.
+        let mut filled = VerifierState::initial_with_maps(vec![
+            None,
+            Some(desc(Some(BtfValueLayout {
+                size: 8,
+                members: vec![
+                    BtfMemberLayout { offset: 0, size: 4 },
+                    BtfMemberLayout { offset: 4, size: 4 },
+                ],
+            }))),
+        ]);
+        filled.regs[1] = RegType::MapPtr { fd: 1 };
+        filled.regs[2] = RegType::Scalar(Range::exact(0));
+        let store =
+            Insn::Store { size: MemSize::W, base: Reg(1), offset: 2, src: Operand::Reg(Reg(2)) };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        assert_eq!(
+            super::check_and_transfer(0, &store, &mut filled, helpers).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by

@@ -50,6 +50,7 @@ fn test_maps() -> Vec<MapDesc> {
             max_entries: 256,
             initial,
             name: None,
+            btf_value: None,
         },
         MapDesc {
             fd: 2,
@@ -59,6 +60,7 @@ fn test_maps() -> Vec<MapDesc> {
             max_entries: 16,
             initial: BTreeMap::new(),
             name: None,
+            btf_value: None,
         },
     ]
 }

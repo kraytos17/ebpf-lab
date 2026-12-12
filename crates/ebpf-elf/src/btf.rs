@@ -159,6 +159,102 @@ impl Btf {
         }
         Err(BtfError::InvalidRecord { type_id, reason: "cyclic type modifiers" })
     }
+
+    /// Value layout of a named map for member-precise verifier bounds.
+    ///
+    /// Resolves the map's `.maps` data-section entry to its `VAR`, the
+    /// VAR to its map-definition struct, the member named `value`,
+    /// exactly one `PTR` layer to the value struct or union (a direct
+    /// struct member resolves as itself, per libbpf-adjacent emitters),
+    /// and emits its byte-granular members. Returns `None`
+    /// (whole-value bounds) when any step fails — unknown shape,
+    /// old-style scalar map definitions, bitfields, or non-byte-aligned
+    /// members. The size is returned whenever the value type itself
+    /// resolves, so callers can still validate descriptors.
+    #[must_use]
+    pub fn map_value_layout(&self, map_name: &str) -> Option<ebpf_isa::BtfValueLayout> {
+        let var = self.datasec_var(map_name)?;
+        let def = self.resolve_type(var.size_or_type).ok()?;
+        if !matches!(def.kind, BtfKind::Struct | BtfKind::Union) {
+            return None;
+        }
+        let mut value = None;
+        for index in 0..usize::from(def.vlen) {
+            let member = self.member(def, index).ok()?;
+            if member.name == "value" {
+                value = Some(member.type_id);
+                break;
+            }
+        }
+        let pointed = self.resolve_type(value?).ok()?;
+        let target = match pointed.kind {
+            BtfKind::Ptr => self.resolve_type(pointed.size_or_type).ok()?,
+            _ => pointed,
+        };
+        let size = usize::try_from(self.type_size(target)?).ok()?;
+        if !matches!(target.kind, BtfKind::Struct | BtfKind::Union) {
+            return Some(ebpf_isa::BtfValueLayout { size, members: Vec::new() });
+        }
+        let mut members = Vec::with_capacity(usize::from(target.vlen));
+        for index in 0..usize::from(target.vlen) {
+            let member = self.member(target, index).ok()?;
+            // Bitfields (and any other non-byte-aligned member) keep
+            // whole-value bounds: byte loads there are legitimate but
+            // unplaceable at member granularity.
+            if target.kind_flag && member.offset_bits >> 24 != 0 {
+                return None;
+            }
+            let offset = member.offset_bits & 0x00FF_FFFF;
+            if offset % 8 != 0 {
+                return None;
+            }
+            let ty = self.resolve_type(member.type_id).ok()?;
+            let member_size = usize::try_from(self.type_size(ty)?).ok()?;
+            if member_size == 0 {
+                return None;
+            }
+            let offset = usize::try_from(offset / 8).ok()?;
+            members.push(ebpf_isa::BtfMemberLayout { offset, size: member_size });
+        }
+        Some(ebpf_isa::BtfValueLayout { size, members })
+    }
+
+    /// The `VAR` record a `.maps` data section declares under `name`.
+    fn datasec_var(&self, map_name: &str) -> Option<&BtfType> {
+        let datasec =
+            self.types.iter().find(|ty| ty.kind == BtfKind::DataSec && ty.name == ".maps")?;
+        let mut start = 0;
+        for _ in 0..datasec.vlen {
+            let type_id = read_u32(self.byte_order, &datasec.payload, start).ok()?;
+            start += 12;
+            let var = self.type_by_id(type_id)?;
+            if var.kind == BtfKind::Var && var.name == map_name {
+                return Some(var);
+            }
+        }
+        None
+    }
+
+    /// Byte size of a resolved type, or `None` when it has none
+    /// (functions, forward declarations, unknown kinds).
+    fn type_size(&self, ty: &BtfType) -> Option<u32> {
+        match ty.kind {
+            BtfKind::Int
+            | BtfKind::Enum
+            | BtfKind::Enum64
+            | BtfKind::Float
+            | BtfKind::Struct
+            | BtfKind::Union => Some(ty.size_or_type),
+            BtfKind::Ptr => Some(8),
+            BtfKind::Array => {
+                let elem = read_u32(self.byte_order, &ty.payload, 0).ok()?;
+                let count = read_u32(self.byte_order, &ty.payload, 8).ok()?;
+                let elem = self.resolve_type(elem).ok()?;
+                self.type_size(elem)?.checked_mul(count)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A common BTF type record and its kind-specific payload.
@@ -827,6 +923,168 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Builds a `.BTF` section whose `my_map` VAR points at a
+    /// two-`int` struct through the libbpf `value`-member convention.
+    ///
+    /// BTF kind numbers follow the kernel ABI (`Int = 1`, `Ptr = 2`,
+    /// `Struct = 4`, `Var = 14`, `DataSec = 15`); the string table is
+    /// `"\0my_map\0value\0my_val\0a\0b\0int\0.maps\0"` (37 bytes).
+    fn typed_map_section(big: bool) -> Vec<u8> {
+        let strings = b"\0my_map\0value\0my_val\0a\0b\0int\0.maps\0";
+        let mut int_payload = Vec::new();
+        put_u32(&mut int_payload, 0, big);
+        let mut struct_payload = Vec::new();
+        for (name_off, offset) in [(21u32, 0u32), (23u32, 32u32)] {
+            put_u32(&mut struct_payload, name_off, big);
+            put_u32(&mut struct_payload, 1, big);
+            put_u32(&mut struct_payload, offset, big);
+        }
+        let mut def_payload = Vec::new();
+        put_u32(&mut def_payload, 8, big);
+        put_u32(&mut def_payload, 3, big);
+        put_u32(&mut def_payload, 0, big);
+        let mut var_payload = Vec::new();
+        put_u32(&mut var_payload, 1, big);
+        let mut datasec_payload = Vec::new();
+        put_u32(&mut datasec_payload, 5, big);
+        put_u32(&mut datasec_payload, 0, big);
+        put_u32(&mut datasec_payload, 32, big);
+        let types = [
+            record(1, 25, 0, 4, &int_payload, big),      // 1: int
+            record(4, 14, 2, 8, &struct_payload, big),   // 2: struct my_val
+            record(2, 0, 0, 2, &[], big),                // 3: ptr to 2
+            record(4, 0, 1, 32, &def_payload, big),      // 4: map-def struct
+            record(14, 1, 0, 4, &var_payload, big),      // 5: var my_map
+            record(15, 29, 1, 0, &datasec_payload, big), // 6: datasec .maps
+        ]
+        .concat();
+        section(&types, strings, big, 0)
+    }
+
+    /// A map value layout resolves through the `value` member with
+    /// byte-granular members, in both byte orders.
+    #[test]
+    fn map_value_layout_resolves_struct_members() {
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout};
+        for big in [false, true] {
+            let parsed = parse_btf_section(&typed_map_section(big)).unwrap();
+            assert_eq!(
+                parsed.map_value_layout("my_map"),
+                Some(BtfValueLayout {
+                    size: 8,
+                    members: vec![
+                        BtfMemberLayout { offset: 0, size: 4 },
+                        BtfMemberLayout { offset: 4, size: 4 },
+                    ],
+                })
+            );
+            assert_eq!(parsed.map_value_layout("nope"), None);
+        }
+    }
+
+    /// Old-style scalar map definitions carry no value type: the layout
+    /// is absent and callers fall back to whole-value bounds.
+    #[test]
+    fn map_value_layout_rejects_scalar_map_def() {
+        // `VAR my_map` points straight at an `int` (no struct, no
+        // `value` member to resolve through).
+        let strings = b"\0my_map\0int\0.maps\0";
+        let mut int_payload = Vec::new();
+        put_u32(&mut int_payload, 0, false);
+        let mut var_payload = Vec::new();
+        put_u32(&mut var_payload, 1, false);
+        let mut datasec_payload = Vec::new();
+        put_u32(&mut datasec_payload, 2, false);
+        put_u32(&mut datasec_payload, 0, false);
+        put_u32(&mut datasec_payload, 4, false);
+        let types = [
+            record(1, 8, 0, 4, &int_payload, false),
+            record(14, 1, 0, 1, &var_payload, false),
+            record(15, 12, 1, 0, &datasec_payload, false),
+        ]
+        .concat();
+        let parsed = parse_btf_section(&section(&types, strings, false, 0)).unwrap();
+        assert_eq!(parsed.map_value_layout("my_map"), None);
+    }
+
+    /// A bitfield anywhere in the value drops the whole layout: byte
+    /// loads into bitfield storage are legitimate but unplaceable.
+    #[test]
+    fn map_value_layout_rejects_bitfields() {
+        // Same shape as `typed_map_section`, but the struct carries the
+        // kind flag and member `a` is a 2-bit field at offset 0.
+        let strings = b"\0my_map\0value\0my_val\0a\0b\0int\0.maps\0";
+        let mut int_payload = Vec::new();
+        put_u32(&mut int_payload, 0, false);
+        let mut struct_payload = Vec::new();
+        put_u32(&mut struct_payload, 21, false);
+        put_u32(&mut struct_payload, 1, false);
+        put_u32(&mut struct_payload, 2 << 24, false);
+        put_u32(&mut struct_payload, 23, false);
+        put_u32(&mut struct_payload, 1, false);
+        put_u32(&mut struct_payload, 32, false);
+        let mut struct_record = Vec::new();
+        put_u32(&mut struct_record, 14, false);
+        put_u32(&mut struct_record, (1 << 31) | (4 << 24) | 2, false);
+        put_u32(&mut struct_record, 8, false);
+        struct_record.extend_from_slice(&struct_payload);
+        let mut def_payload = Vec::new();
+        put_u32(&mut def_payload, 8, false);
+        put_u32(&mut def_payload, 3, false);
+        put_u32(&mut def_payload, 0, false);
+        let mut var_payload = Vec::new();
+        put_u32(&mut var_payload, 1, false);
+        let mut datasec_payload = Vec::new();
+        put_u32(&mut datasec_payload, 5, false);
+        put_u32(&mut datasec_payload, 0, false);
+        put_u32(&mut datasec_payload, 32, false);
+        let types = [
+            record(1, 25, 0, 4, &int_payload, false),
+            struct_record,
+            record(2, 0, 0, 2, &[], false),
+            record(4, 0, 1, 32, &def_payload, false),
+            record(14, 1, 0, 4, &var_payload, false),
+            record(15, 29, 1, 0, &datasec_payload, false),
+        ]
+        .concat();
+        let parsed = parse_btf_section(&section(&types, strings, false, 0)).unwrap();
+        assert_eq!(parsed.map_value_layout("my_map"), None);
+    }
+
+    /// The committed typed-map fixture resolves to two 4-byte members.
+    #[test]
+    fn map_value_layout_matches_committed_fixture() {
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout};
+        use object::{Object as _, ObjectSection as _};
+        let bytes = include_bytes!("../../../tests/fixtures/btf_typed_map.o");
+        let obj = object::File::parse(&bytes[..]).unwrap();
+        let section = obj.section_by_name(".BTF").unwrap();
+        let parsed = parse_btf_section(section.data().unwrap()).unwrap();
+        assert_eq!(
+            parsed.map_value_layout("my_map"),
+            Some(BtfValueLayout {
+                size: 8,
+                members: vec![
+                    BtfMemberLayout { offset: 0, size: 4 },
+                    BtfMemberLayout { offset: 4, size: 4 },
+                ],
+            })
+        );
+        assert_eq!(parsed.map_value_layout("nope"), None);
+    }
+
+    /// Old-style scalar map definitions (like the committed CO-RE
+    /// fixture) carry no value type: the layout stays absent.
+    #[test]
+    fn old_style_map_def_has_no_value_layout() {
+        use object::{Object as _, ObjectSection as _};
+        let bytes = include_bytes!("../../../tests/fixtures/reloc_btf.o");
+        let obj = object::File::parse(&bytes[..]).unwrap();
+        let section = obj.section_by_name(".BTF").unwrap();
+        let parsed = parse_btf_section(section.data().unwrap()).unwrap();
+        assert_eq!(parsed.map_value_layout("my_map"), None);
     }
 
     #[test]

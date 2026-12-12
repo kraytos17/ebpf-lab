@@ -379,6 +379,63 @@ fn verify_and_run_writable_data() {
 }
 
 #[test]
+fn verify_and_run_btf_typed_map() {
+    // In-member loads verify against the staged BTF layout; the
+    // cross-member twin rejects with the member variant (bounds phase,
+    // before alignment), never a VM fault.
+    // Rejections print per entry without failing the command; both
+    // verdicts must appear on stdout.
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_named.json").to_string_lossy(),
+        &fixture("btf_typed_map.o").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("crosses a member boundary"), "out: {out}");
+}
+
+#[test]
+fn run_btf_typed_map_null_lookup() {
+    // Empty map: lookup misses, both entries exit 0 without faulting.
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_named.json").to_string_lossy(),
+        &fixture("btf_typed_map.o").to_string_lossy(),
+    ]);
+    assert!(out.contains("exit: 0"), "out: {out}");
+}
+
+#[test]
+fn btf_value_size_mismatch_errors() {
+    // A BTF-resolved size that disagrees with the JSON value_size is a
+    // provably wrong config: fail loudly, naming the map and fd.
+    let dir = std::env::temp_dir().join("ebpf-lab-cli-test-btf-size");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("mismatch-maps.json");
+    fs::write(
+        &bad,
+        br#"[{"fd":1,"type":"hash","key_size":4,"value_size":16,"max_entries":16,"initial":{},"name":"my_map"}]"#,
+    )
+    .unwrap();
+    let out = cli()
+        .args([
+            "verify",
+            "--maps",
+            &bad.to_string_lossy(),
+            &fixture("btf_typed_map.o").to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "size mismatch should fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("my_map"), "stderr names the map: {err}");
+    assert!(err.contains("value_size"), "stderr names the field: {err}");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn verify_and_run_bss_zero() {
     // Uninitialized statics read zero from zero-filled `.bss`.
     let out = run_ok(&["verify", &fixture("bss_zero.o").to_string_lossy()]);

@@ -257,6 +257,7 @@ fn oversized_map_fd_capped_not_allocated() {
         max_entries: 1,
         initial: BTreeMap::new(),
         name: None,
+        btf_value: None,
     });
     verify_fixture_with_maps("mov_exit.bin", maps).expect("capped table should verify");
 }

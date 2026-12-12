@@ -23,6 +23,7 @@ pub fn test_maps() -> Vec<ebpf_verifier::MapDesc> {
             max_entries: 256,
             initial,
             name: None,
+            btf_value: None,
         },
         ebpf_verifier::MapDesc {
             fd: 2,
@@ -32,6 +33,7 @@ pub fn test_maps() -> Vec<ebpf_verifier::MapDesc> {
             max_entries: 16,
             initial: BTreeMap::new(),
             name: None,
+            btf_value: None,
         },
     ]
 }

@@ -4,15 +4,15 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-419-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-47-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-429-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-48-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
 Implements the **decode → disassemble → CFG → VM → verify → optimize** pipeline:
 a memory model (uninitialized-stack detection, alignment enforcement, packet,
 map, and read-only/writable data regions), an XDP packet simulator (`xdp` subcommand,
-`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus ten
+`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus twelve
 clang-built objects, three libFuzzer harnesses, property-based tests, and golden/snapshot coverage.
 
 ## Quickstart
@@ -153,6 +153,7 @@ Highlights:
 | `core_local.o` / `core_target.o` | Clang-built CO-RE field offset relocation against a reordered target layout |
 | `writable_data.o` | Clang-built XDP prog: mutable-global store/load roundtrip through `.data`, exit 42 |
 | `bss_zero.o` | Clang-built XDP prog: zero-filled `.bss` read, exit 0 |
+| `btf_typed_map.o` | Clang-built XDP prog: BTF-typed 8 B map value (two u32 members), in-member entry verifies, cross-member entry rejects with `MapMemberOutOfBounds`, exit 0 |
 | `loop_unbounded.bin` | `UnboundedLoop` rejection (exitless loops prove no trip count) |
 | `loop_over_budget.bin` | Accepted-but-over-budget gap pin: 10M-bound loop vs the 1M CLI budget |
 

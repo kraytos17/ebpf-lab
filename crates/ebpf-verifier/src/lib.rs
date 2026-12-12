@@ -186,6 +186,29 @@ pub enum VerifyError {
         value_size: usize,
     },
 
+    /// Map value access crossing a BTF member boundary. The access
+    /// fits the descriptor's `value_size`, but no single struct or
+    /// union member contains it — usually a type confusion or a
+    /// wrong member offset. Whole-value accesses (offset 0, width
+    /// equal to `value_size`, e.g. `memset`-shaped clears) always
+    /// pass; maps without a staged BTF layout keep whole-value
+    /// bounds.
+    #[error(
+        "map member out of bounds at pc {pc}: fd {fd} offset {offset} size {size} crosses a member boundary (value size {value_size})"
+    )]
+    MapMemberOutOfBounds {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// File descriptor of the map the pointer belongs to.
+        fd: i64,
+        /// Byte offset from the value start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+        /// Descriptor's value width in bytes.
+        value_size: usize,
+    },
+
     /// Packet access outside the loaded packet (`data + offset + size`).
     #[error(
         "packet out of bounds at pc {pc}: offset {offset} size {size} exceeds packet length {packet_len}"

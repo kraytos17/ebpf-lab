@@ -41,6 +41,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   return-value propagation, callee-saved register checks, recursion and
   cross-boundary jump diagnostics; reject cross-frame stack pointers and
   conservatively reject calls inside loops.
+- `ebpf-isa`: `btf_layout` module with `BtfValueLayout`/`BtfMemberLayout`
+  plus variable and struct/union resolution over local `.BTF` types
+  (bitfields and old-style map definitions unresolvable by design).
+- `ebpf-vm`: `MapDesc.btf_value` with `with_btf_value`/`refines_bounds`
+  and typed-map test literals (size agreement enforced at construction).
+- `ebpf-elf`: `Btf::map_value_layout` resolving a map name to its staged
+  value layout through the section-name convention (`my_map` → `my_val`).
+- `ebpf-verifier`: `MapMemberOutOfBounds` with a bounds-phase member
+  containment rule (whole-value accesses always pass, maps without a
+  staged layout keep value-size bounds).
+- CLI: stage local-BTF value layouts onto named `--maps` descriptors in
+  `verify`, `run`, and `xdp` (size mismatch with `value_size` is a fatal
+  config error); fixtures `btf_typed_map.o` (accept in-member entry,
+  reject cross-member entry) with verify/run/mismatch pins.
 - Fixtures: add clang-built `subprog_call.o` and `subprog_recursive.o` with
   link, verify/run, recursion, and CLI optimization pins.
 

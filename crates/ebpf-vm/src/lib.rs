@@ -792,6 +792,7 @@ mod tests {
             max_entries: 8,
             initial,
             name: None,
+            btf_value: None,
         }]
     }
 

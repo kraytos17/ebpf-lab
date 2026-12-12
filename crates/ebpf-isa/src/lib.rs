@@ -20,12 +20,18 @@
 //! let insns = decode_program(&bytes).unwrap();
 //! assert_eq!(insns.len(), 2);
 //! ```
+//!
+//! [`btf_layout`] carries orthogonal metadata: per-map BTF value
+//! geometry staged into map descriptors for member-precise verifier
+//! bounds. It never touches the wire format.
 
+pub mod btf_layout;
 pub mod decode;
 pub mod encode;
 pub mod insn;
 pub mod opcode;
 
+pub use btf_layout::{BtfMemberLayout, BtfValueLayout};
 pub use decode::decode_program;
 pub use encode::{EncodeError, encode_program};
 pub use insn::{AluOp, DecodeError, Endian, Insn, JumpOp, MemSize, Operand, RawInsn, Reg, Width};

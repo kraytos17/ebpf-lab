@@ -75,6 +75,16 @@ pub struct MapDesc {
     /// JSON without this field keeps parsing via `#[serde(default)]`.
     #[serde(default)]
     pub name: Option<String>,
+    /// BTF value layout for member-precise verifier bounds (`None` =
+    /// whole-value bounds).
+    ///
+    /// Staged from the object's `.BTF` at link time, never from JSON
+    /// (hence `#[serde(skip)]`); the JSON `value_size` stays
+    /// authoritative, and a resolved BTF size that disagrees with it
+    /// fails the link loudly. The VM never consults it (runtime still
+    /// bounds by `value_size`).
+    #[serde(skip)]
+    pub btf_value: Option<ebpf_isa::BtfValueLayout>,
 }
 
 /// Serde codec for [`MapDesc::initial`]: JSON hex strings (listed byte
@@ -628,6 +638,7 @@ mod tests {
             max_entries: max,
             initial: BTreeMap::new(),
             name: None,
+            btf_value: None,
         }
     }
 
@@ -690,6 +701,7 @@ mod tests {
             max_entries: 2,
             initial: BTreeMap::new(),
             name: None,
+            btf_value: None,
         }
     }
 

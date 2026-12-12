@@ -61,6 +61,7 @@ the raw decoder).
 | `core_local.o` | 2 slots (2insns) | CO-RE field offset immediate | 8 with `core_target.o` | Clang 23.1.5, `-target bpf -O2 -g`; resolves `task_struct.pid` against the target layout below |
 | `writable_data.o` | 6 slots (5insns) | Clang `-O2` counter probe: `counter += 1` via one `R_BPF_64_64` reloc for `.data` (variable symbol) | 42 | Mutable-global roundtrip through writable staging; generated with clang 23.1.5 from `wdata.c` below |
 | `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
+| `btf_typed_map.o` | 2 × 9 slots (2 × 8insns) | Clang `-O2 -g` XDP prog with two entries sharing one `my_map` hash map (8 B value: two `__u32` struct members); one `R_BPF_64_64` reloc per entry at slot 2 | 0 (empty-map miss → early exit) | BTF member bounds: the in-member entry (`offsets 0, 4`) verifies, the cross-member twin (`offset 2`) rejects with `MapMemberOutOfBounds` before alignment; size mismatch with `maps_named.json` `value_size` is a fatal config error. Generated with clang 23.1.5 from `btf_typed_map.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -224,6 +225,44 @@ __attribute__((section("xdp"), used))
 int xdp_prog(void *ctx) {
     (void)ctx;
     return seen;
+}
+```
+
+`btf_typed_map.c` → `btf_typed_map.o` (`-O2 -g`; `-g` keeps `.BTF` so
+the loader can stage the `my_val` struct layout; `lossy_*` casts keep
+clang from folding the map-fd `ld_imm_dw` reloc slot away):
+
+```c
+struct my_val { unsigned int lo; unsigned int hi; };
+struct bpf_map_def __attribute__((section(".maps"), used)) my_map = {
+    .type = 1,
+    .key_size = 4,
+    .value_size = 8,
+    .max_entries = 16,
+};
+__attribute__((section("xdp/accept"), used)) int
+xdp_accept(void *ctx) {
+    unsigned int lossy_key = (unsigned int)(unsigned long)ctx;
+    __u32 key = (__u32)(lossy_key & 0xFFu);
+    struct my_val *v = bpf_map_lookup_elem(&my_map, &key);
+    if (!v)
+        return 0;
+    unsigned int lossy_off = (unsigned int)(unsigned long)ctx;
+    if ((lossy_off & 0xFFFFFFFFu) == 0xFFFFFFFFu)
+        return *(__u32 *)((char *)v + 2);
+    return (int)(v->lo + v->hi);
+}
+__attribute__((section("xdp/reject"), used)) int
+xdp_reject(void *ctx) {
+    unsigned int lossy_key = (unsigned int)(unsigned long)ctx;
+    __u32 key = (__u32)(lossy_key & 0xFFu);
+    struct my_val *v = bpf_map_lookup_elem(&my_map, &key);
+    if (!v)
+        return 0;
+    unsigned int lossy_off = (unsigned int)(unsigned long)ctx;
+    if ((lossy_off & 0xFFFFFFFFu) != 0xFFFFFFFFu)
+        return *(__u32 *)((char *)v + 2);
+    return (int)(v->lo + v->hi);
 }
 ```
 

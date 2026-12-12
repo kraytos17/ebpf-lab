@@ -309,6 +309,45 @@ fn map_name_table(descs: &[ebpf_vm::MapDesc]) -> anyhow::Result<HashMap<String, 
     Ok(table)
 }
 
+/// Attach staged BTF value layouts to named maps from the object's own
+/// `.BTF` (local types, not `--target-btf`). A resolved layout whose
+/// size disagrees with the `--maps` `value_size` is a provably wrong
+/// config and fails loudly; an unresolvable shape (old-style map
+/// definitions, bitfields) silently keeps whole-value bounds. Objects
+/// without BTF skip untouched.
+fn attach_btf_layouts(path: &Path, descs: &mut [ebpf_vm::MapDesc]) -> anyhow::Result<()> {
+    if !descs.iter().any(|desc| desc.name.is_some()) {
+        return Ok(());
+    }
+    // Flat `.bin` files carry no BTF: nothing to stage.
+    let Ok(sections) = ebpf_elf::btf_sections(
+        &fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?,
+    ) else {
+        return Ok(());
+    };
+    if !sections.iter().any(|section| section.name == ".BTF") {
+        return Ok(());
+    }
+    let bytes =
+        fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
+    let btf = ebpf_elf::parse_btf(&bytes)
+        .with_context(|| format!("parsing local BTF from `{}`", path.display()))?;
+    for desc in descs.iter_mut() {
+        let Some(name) = desc.name.as_deref() else { continue };
+        let Some(layout) = btf.map_value_layout(name) else { continue };
+        if layout.size != desc.value_size {
+            anyhow::bail!(
+                "BTF value size {} for map `{name}` (fd {}) disagrees with --maps value_size {}",
+                layout.size,
+                desc.fd,
+                desc.value_size
+            );
+        }
+        desc.btf_value = Some(layout);
+    }
+    Ok(())
+}
+
 /// Load, link, then decode every program in `path`.
 ///
 /// CO-RE relocations resolve before linking, and map-fd and data relocations
@@ -518,7 +557,8 @@ fn cmd_verify(
         None => packet_len,
     };
 
-    let descs = load_maps(link.maps)?;
+    let mut descs = load_maps(link.maps)?;
+    attach_btf_layouts(path, &mut descs)?;
     let base_config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
         maps: descs.clone(),
@@ -584,7 +624,8 @@ const DEFAULT_MAX_STEPS: usize = 1_000_000;
 /// present.
 fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()> {
     use ebpf_vm::StepResult;
-    let descs = load_maps(link.maps)?;
+    let mut descs = load_maps(link.maps)?;
+    attach_btf_layouts(path, &mut descs)?;
     let programs = load_decoded_with_maps(path, &descs, link.target_btf)?;
     let stores = if descs.is_empty() {
         Vec::new()
@@ -671,9 +712,11 @@ fn cmd_xdp(
     use ebpf_vm::StepResult;
     let packet = fs::read(packet_path)
         .with_context(|| format!("reading packet file `{}`", packet_path.display()))?;
+    let mut maps = load_maps(link.maps)?;
+    attach_btf_layouts(path, &mut maps)?;
     let config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
-        maps: load_maps(link.maps)?,
+        maps,
         packet_len: Some(packet.len()),
         data_len: None,
         writable_data_len: None,
