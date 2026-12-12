@@ -24,6 +24,14 @@
 //! Only [`load_raw_bytes`] checks that the length is a multiple of 8, because
 //! an object section carries no such guarantee until it is linked.
 
+mod btf;
+mod btf_ext;
+pub use btf::{
+    Btf, BtfEnumValue, BtfError, BtfKind, BtfMember, BtfType, CoreRelocKind, CoreRelocation,
+    parse_btf_section,
+};
+pub use btf_ext::{CoreRelocError, parse_core_relocations, resolve_core_relocations};
+
 use object::{Object, ObjectSection, ObjectSymbol};
 use std::fmt;
 use std::path::Path;
@@ -274,6 +282,8 @@ pub struct ElfProgram {
     /// to [`ElfProgram::bytes`] before decode, so the linked image is
     /// flat and call targets are plain decoded indices.
     pub text_sections: Vec<DataSection>,
+    /// Core relocations associated with this program's ELF section.
+    pub core_relocations: Vec<CoreRelocation>,
 }
 
 /// Raw ELF `r_type` for a map-fd `ld_imm_dw` relocation (`R_BPF_64_64`).
@@ -282,6 +292,57 @@ pub const R_BPF_64_64: u32 = 1;
 pub const R_BPF_64_32: u32 = 10;
 
 impl ElfProgram {
+    /// Resolves this program's CO-RE relocations against target BTF.
+    ///
+    /// Patches the program and its captured subprogram sections atomically,
+    /// before resolving call relocations or decoding instructions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreRelocError`] if a relocation cannot be resolved or patched.
+    pub fn resolve_core_relocs(
+        &mut self,
+        local: &Btf,
+        target: &Btf,
+    ) -> Result<usize, CoreRelocError> {
+        if self.core_relocations.is_empty() {
+            return Ok(0);
+        }
+        let mut sections = Vec::new();
+        for reloc in &self.core_relocations {
+            if sections.iter().any(|(name, _): &(String, Vec<u8>)| *name == reloc.section_name) {
+                continue;
+            }
+            let bytes = if reloc.section_name == self.name {
+                &self.bytes
+            } else {
+                &self
+                    .text_sections
+                    .iter()
+                    .find(|section| section.name == reloc.section_name)
+                    .ok_or_else(|| CoreRelocError::InvalidInstruction {
+                        section: reloc.section_name.clone(),
+                        offset: reloc.instruction_offset,
+                    })?
+                    .bytes
+            };
+            sections.push((reloc.section_name.clone(), bytes.clone()));
+        }
+        let count =
+            btf_ext::apply_core_relocations(&self.core_relocations, local, target, &mut sections)?;
+        for (name, bytes) in sections {
+            if name == self.name {
+                self.bytes = bytes;
+            } else if let Some(section) =
+                self.text_sections.iter_mut().find(|section| section.name == name)
+            {
+                section.bytes = bytes;
+            }
+        }
+        self.core_relocations.clear();
+        Ok(count)
+    }
+
     /// Patches map-fd `ld_imm_dw` immediates in `self.bytes` in place.
     ///
     /// `map_fds` maps a `.maps` symbol name to the fd immediate to write.
@@ -322,6 +383,7 @@ impl ElfProgram {
     ///         addend: 0,
     ///     }],
     ///     data_sections: Vec::new(),
+    ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
     /// };
     /// let fds = HashMap::from([("my_map".to_string(), 1)]);
@@ -451,6 +513,7 @@ impl ElfProgram {
     ///         addend: 0,
     ///     }],
     ///     data_sections: Vec::new(),
+    ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
     /// };
     /// let data = HashMap::from([(".rodata".to_string(), (0x5_0000i64, 20usize))]);
@@ -608,6 +671,7 @@ impl ElfProgram {
     ///         addend: 0,
     ///     }],
     ///     data_sections: Vec::new(),
+    ///     core_relocations: Vec::new(),
     ///     text_sections: vec![ebpf_elf::DataSection {
     ///         name: ".text".into(),
     ///         bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -808,19 +872,18 @@ impl ElfProgram {
                         len: self.bytes.len(),
                     });
                 };
-                #[allow(clippy::manual_is_multiple_of)]
-                if target_byte % slot_size != 0 {
-                    return Err(ElfError::RelocOutOfBounds {
-                        offset: reloc.offset,
-                        len: self.bytes.len(),
-                    });
-                }
                 let Ok(target_byte) = usize::try_from(target_byte) else {
                     return Err(ElfError::RelocOutOfBounds {
                         offset: reloc.offset,
                         len: self.bytes.len(),
                     });
                 };
+                if !target_byte.is_multiple_of(ebpf_isa::RawInsn::SIZE) {
+                    return Err(ElfError::RelocOutOfBounds {
+                        offset: reloc.offset,
+                        len: self.bytes.len(),
+                    });
+                }
                 let Some(target_slot) = target_byte.checked_div(ebpf_isa::RawInsn::SIZE) else {
                     return Err(ElfError::RelocOutOfBounds {
                         offset: reloc.offset,
@@ -965,6 +1028,7 @@ impl ElfProgram {
     ///     bytes: vec![0x95, 0, 0, 0, 0, 0, 0, 0],
     ///     relocations: Vec::new(),
     ///     data_sections: Vec::new(),
+    ///     core_relocations: Vec::new(),
     ///     text_sections: Vec::new(),
     /// };
     /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new()).unwrap();
@@ -1072,6 +1136,12 @@ pub enum ElfError {
     /// Object parsing failure.
     #[error("cannot parse object file: {0}")]
     Parse(#[from] object::Error),
+    /// BTF parsing failure.
+    #[error(transparent)]
+    Btf(#[from] BtfError),
+    /// The ELF object has no core `.BTF` section.
+    #[error("object file has no .BTF section")]
+    MissingBtf,
     /// No eBPF program sections found.
     #[error("no eBPF program sections found in {0}")]
     NoPrograms(String),
@@ -1128,6 +1198,8 @@ impl PartialEq for ElfError {
                 Self::Io { path: b_path, source: b_src },
             ) => a_path == b_path && a_src.kind() == b_src.kind(),
             (Self::Parse(a), Self::Parse(b)) => a.to_string() == b.to_string(),
+            (Self::Btf(a), Self::Btf(b)) => a == b,
+            (Self::MissingBtf, Self::MissingBtf) => true,
             (Self::NoPrograms(a), Self::NoPrograms(b)) => a == b,
             (Self::BadRawLength(a), Self::BadRawLength(b)) => a == b,
             (
@@ -1205,6 +1277,14 @@ pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError>
         text_sections.push(DataSection { name: name.to_string(), bytes: bytes.to_vec() });
     }
 
+    let core_relocations = if let Some(ext) = obj.section_by_name(".BTF.ext") {
+        let local = obj.section_by_name(".BTF").ok_or(ElfError::MissingBtf)?;
+        let btf = parse_btf_section(local.data().map_err(ElfError::Parse)?)?;
+        parse_core_relocations(ext.data().map_err(ElfError::Parse)?, &btf)?
+    } else {
+        Vec::new()
+    };
+
     let mut programs = Vec::new();
     for section in obj.sections() {
         let Ok(name) = section.name() else { continue };
@@ -1258,6 +1338,14 @@ pub fn load_bytes(data: &[u8], label: &str) -> Result<Vec<ElfProgram>, ElfError>
             relocations,
             data_sections: data_sections.clone(),
             text_sections: text_sections.clone(),
+            core_relocations: core_relocations
+                .iter()
+                .filter(|reloc| {
+                    reloc.section_name == name
+                        || text_sections.iter().any(|text| text.name == reloc.section_name)
+                })
+                .cloned()
+                .collect(),
         });
     }
     if programs.is_empty() {
@@ -1281,6 +1369,44 @@ fn is_data_section(name: &str) -> bool {
 /// only code sections link.
 fn is_text_section(name: &str) -> bool {
     matches!(name, ".text") || name.starts_with(".text.")
+}
+
+/// Parses the core `.BTF` section from an ELF object.
+///
+/// This explicit operation validates BTF type records; ordinary ELF loading
+/// and [`btf_sections`] remain presence-only and do not reject malformed BTF.
+///
+/// # Errors
+///
+/// - [`ElfError::Parse`] if `data` is not a valid object file.
+/// - [`ElfError::MissingBtf`] if the object has no `.BTF` section.
+/// - [`ElfError::Btf`] if the `.BTF` section is malformed or duplicated.
+///
+/// # Examples
+///
+/// ```
+/// use ebpf_elf::{ElfError, parse_btf};
+///
+/// assert!(matches!(parse_btf(&[]), Err(ElfError::Parse(_))));
+/// ```
+pub fn parse_btf(data: &[u8]) -> Result<Btf, ElfError> {
+    let obj = object::File::parse(data)?;
+    let mut btf_data = None;
+    for section in obj.sections() {
+        let Ok(name) = section.name() else { continue };
+        if !matches!(SectionKind::classify(name), SectionKind::Btf) || name != ".BTF" {
+            continue;
+        }
+        if btf_data.is_some() {
+            return Err(BtfError::InvalidHeader.into());
+        }
+
+        let bytes = section.data().map_err(ElfError::Parse)?;
+        btf_data = Some(bytes);
+    }
+
+    let bytes = btf_data.ok_or(ElfError::MissingBtf)?;
+    Ok(parse_btf_section(bytes)?)
 }
 
 /// Lists BTF debug sections in an object file's bytes.
@@ -1339,6 +1465,7 @@ pub fn load_raw_bytes(path: &Path) -> Result<ElfProgram, ElfError> {
         relocations: Vec::new(),
         data_sections: Vec::new(),
         text_sections: Vec::new(),
+        core_relocations: Vec::new(),
     })
 }
 
@@ -1446,6 +1573,20 @@ mod tests {
         assert_matches!(btf_sections(&[]), Err(ElfError::Parse(_)));
     }
 
+    #[test]
+    fn parse_btf_finds_valid_core_section() {
+        let bytes = include_bytes!("../../../tests/fixtures/reloc_btf.o");
+        let parsed = parse_btf(bytes).unwrap();
+        assert_eq!(parsed.types.len(), 8);
+        assert_eq!(parsed.types[1].name, "bpf_map_def");
+    }
+
+    #[test]
+    fn parse_btf_reports_missing_section() {
+        let bytes = include_bytes!("../../../tests/fixtures/reloc_map_lookup.o");
+        assert_eq!(parse_btf(bytes).unwrap_err(), ElfError::MissingBtf);
+    }
+
     /// Section symbols carry no name in the symbol table (`st_name = 0`):
     /// the loader falls back to the section header name, so the data
     /// reloc in the committed probe resolves to `.rodata` (not `""`).
@@ -1477,6 +1618,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         }
     }
@@ -1493,6 +1635,7 @@ mod tests {
             bytes: vec![0x95; 8],
             relocations: Vec::new(),
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         };
 
@@ -1572,6 +1715,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         };
         assert_eq!(
@@ -1597,6 +1741,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         }
     }
@@ -1710,6 +1855,7 @@ mod tests {
                 },
             ],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         };
         let data =
@@ -1761,6 +1907,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: vec![DataSection {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -1804,6 +1951,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: vec![DataSection {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -1843,6 +1991,7 @@ mod tests {
             ],
             relocations: Vec::new(),
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: Vec::new(),
         };
         let mut calls = Vec::new();
@@ -1868,6 +2017,7 @@ mod tests {
                 addend: 0,
             }],
             data_sections: Vec::new(),
+            core_relocations: Vec::new(),
             text_sections: vec![DataSection {
                 name: ".text".into(),
                 bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],

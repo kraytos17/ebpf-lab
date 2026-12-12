@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus six clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus eight clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The forty-two programs
+## The forty-four programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -57,8 +57,27 @@ the raw decoder).
 | `data_lookup.o` | 5 slots (4 insns) | Clang `-O0` mutable-table probe: `dtable[2]` via one `R_BPF_64_64` reloc for `.data` (section symbol, `WA` flags — staged read-only like `.rodata`) | 33 (`xdp` run; default `verify` rejects the uninitialized context spill) | Writable-ELF read-only staging: `inspect` lists the `.data` section, `verify --packet-len` accepts, `optimize` links with no `--maps`. Generated with `clang -target bpf -O0 -c data_lookup.c -o data_lookup.o` (clang 23.1.1, probe source below); fuzz corpus excludes it (`*.bin` only) |
 | `subprog_call.o` | 9 slots (5insns) | Clang `-O2` XDP entry calls one `noinline` helper twice; two `R_BPF_64_32` relocs at byte offsets 8 and 24 target `.text` | 83 | Subprogram linking, private frames and return-to-caller; generated with clang 23.1.5 from `subprog_call.c` below |
 | `subprog_recursive.o` | 19 slots (4insns) | Clang `-O0` recursive helper; entry reloc targets `.text`, recursive `.text` call is direct relative with no reloc | rejects with `RecursiveCall` under `--packet-len 64` | Direct-call linking plus verifier recursion detection; generated with clang 23.1.5 from `subprog_recursive.c` below |
+| `core_local.o` | 2 slots (2insns) | CO-RE field offset immediate | 8 with `core_target.o` | Clang 23.1.5, `-target bpf -O2 -g`; resolves `task_struct.pid` against the target layout below |
+| `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
+
+CO-RE probes, compiled with `clang -target bpf -O2 -g -c`:
+
+```c
+/* core_local.o */
+struct task_struct { int pid; long state; } __attribute__((preserve_access_index));
+__attribute__((section("xdp"), used)) int xdp_prog(void *ctx) {
+    (void)ctx;
+    return __builtin_preserve_field_info(((struct task_struct *)0)->pid, 0);
+}
+```
+
+```c
+/* core_target.o */
+struct task_struct { long state; int pid; } __attribute__((preserve_access_index));
+__attribute__((section("xdp"), used)) int xdp_prog(struct task_struct *t) { return t->pid; }
+```
 
 The existing `.o` fixtures reproduce from these probes with clang 23.1.1;
 the two subprogram-call fixtures were built with clang 23.1.5.

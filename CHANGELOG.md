@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-elf`: parse BTF and resolve CO-RE relocations against target BTF;
+  `run`, `verify`, and `xdp` accept `--target-btf` for relocatable programs.
 - `ebpf-elf`: link `R_BPF_64_32` pseudo-call relocations against captured
   `.text*` sections and convert direct relative calls to absolute decoded
   targets before decode; `resolve_all_relocs` reports call sites alongside

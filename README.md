@@ -4,8 +4,8 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-375-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-42-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-403-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-44-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
@@ -39,12 +39,17 @@ cargo build --workspace
 | `verify --max-iterations N` | Widening threshold for loops (default 16) | `ebpf-lab verify --max-iterations 32 program.bin` |
 | `verify/xdp --max-loop-steps N` | Loop step budget, proven trips must fit (default 1000000) | `ebpf-lab verify --max-loop-steps 100000000 program.bin` |
 | `verify/run --maps M` | Map descriptors with initial values (JSON) | `ebpf-lab verify --maps maps.json program.bin` |
+| `verify/run/xdp --target-btf FILE` | Resolve CO-RE relocations using raw BTF (such as `/sys/kernel/btf/vmlinux`) or an ELF object's `.BTF` section | `ebpf-lab verify program.o --target-btf target.o` |
 | `verify --packet P` / `--packet-len N` | Packet context for bound checks (file wins) | `ebpf-lab verify --packet pkt.bin program.bin` |
 | `xdp` | Verify then run an XDP program against a packet | `ebpf-lab xdp program.bin packet.bin` |
 | `xdp --trace` | Per-step trace with packet-field annotations | `ebpf-lab xdp --trace program.bin packet.bin` |
 | `optimize` | SSA-optimize to flat bytecode (`-o` output) | `ebpf-lab optimize program.bin -o opt.bin` |
 
 Input is `.bin` (flat bytecode) or `.o` (ELF); the CLI auto-detects.
+Programs with CO-RE relocations require `--target-btf` for `run`, `verify`,
+or `xdp`; `optimize` refuses them. Resolution uses 64-bit pointer sizes,
+requires matching local and target byte order, and rejects unresolved or
+ambiguous relocations instead of emitting poisoned instructions.
 
 ## Architecture
 
@@ -71,7 +76,7 @@ Input is `.bin` (flat bytecode) or `.o` (ELF); the CLI auto-detects.
 | Crate | Purpose | Key types |
 |-------|---------|-----------|
 | [`ebpf-isa`](crates/ebpf-isa) | Instruction encoding/decoding | `RawInsn`, `Insn`, `Reg`, `MemSize`, `Width`, `encode_program`, `AluOp::apply` |
-| [`ebpf-elf`](crates/ebpf-elf) | ELF `.o` parsing, section extraction, reloc linking, BTF presence | `ElfProgram`, `ProgType`, `SectionKind`, `BtfSection`, `DataSection`, `resolve_map_relocs`, `resolve_data_relocs`, `resolve_call_relocs`, `resolve_all_relocs` |
+| [`ebpf-elf`](crates/ebpf-elf) | ELF `.o` parsing, section extraction, BTF parsing and relocation linking | `ElfProgram`, `Btf`, `CoreRelocation`, `resolve_core_relocations`, `resolve_all_relocs` |
 | [`ebpf-disasm`](crates/ebpf-disasm) | Bytecode → human-readable text | `disassemble`, `Display for Insn` |
 | [`ebpf-cfg`](crates/ebpf-cfg) | Control-flow graph construction | `BasicBlock`, `Cfg`, `Pc`, `Slot`, `to_dot` |
 | [`ebpf-vm`](crates/ebpf-vm) | Interpreter + memory + map/XDP/rodata simulator | `Vm`, `ExecInsn`, `MemoryView`, `MemError`, `MapStore`, `MapDesc`, `XdpAction`, `run_xdp`, `RODATA_BASE` |
@@ -141,6 +146,7 @@ Highlights:
 | `rodata_lookup.o` | Clang-built XDP prog: const-table data reloc links at load, exit 30 |
 | `data_lookup.o` | Clang-built XDP prog (`-O0`): mutable-table `.data` reloc links at load, exit 33; `optimize` links it with no `--maps` |
 | `reloc_btf.o` | Same probe with debug info: `inspect` shows the BTF block |
+| `core_local.o` / `core_target.o` | Clang-built CO-RE field offset relocation against a reordered target layout |
 | `loop_unbounded.bin` | `UnboundedLoop` rejection (exitless loops prove no trip count) |
 | `loop_over_budget.bin` | Accepted-but-over-budget gap pin: 10M-bound loop vs the 1M CLI budget |
 

@@ -89,6 +89,9 @@ enum Command {
         /// Path to a `--maps` JSON file (map descriptors with initial values).
         #[arg(long)]
         maps: Option<PathBuf>,
+        /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
+        #[arg(long)]
+        target_btf: Option<PathBuf>,
     },
     /// Verify the program statically (interval analysis, widening for loops).
     ///
@@ -116,6 +119,9 @@ enum Command {
         /// Path to a `--maps` JSON file (map descriptors with initial values).
         #[arg(long)]
         maps: Option<PathBuf>,
+        /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
+        #[arg(long)]
+        target_btf: Option<PathBuf>,
         /// Path to a raw packet file (its length is the packet context).
         #[arg(long)]
         packet: Option<PathBuf>,
@@ -140,6 +146,9 @@ enum Command {
         /// Path to a `--maps` JSON file (map descriptors with initial values).
         #[arg(long)]
         maps: Option<PathBuf>,
+        /// Raw BTF or an ELF object with BTF used to resolve CO-RE relocations.
+        #[arg(long)]
+        target_btf: Option<PathBuf>,
         /// Widening threshold for the pre-run verification (bounds the
         /// analysis, not the program).
         #[arg(long, default_value_t = 16)]
@@ -171,6 +180,13 @@ enum Command {
 struct ProgramInput {
     /// Path to a `.o` ELF object or a flat `.bin` of raw instructions.
     path: PathBuf,
+}
+
+/// Inputs used to resolve relocations before execution or verification.
+#[derive(Clone, Copy)]
+struct LinkOptions<'a> {
+    maps: Option<&'a PathBuf>,
+    target_btf: Option<&'a PathBuf>,
 }
 
 /// Load map descriptors from a `--maps` JSON file.
@@ -252,16 +268,44 @@ fn map_name_table(descs: &[ebpf_vm::MapDesc]) -> anyhow::Result<HashMap<String, 
 
 /// Load, link, then decode every program in `path`.
 ///
-/// Map-fd and data relocations resolve before decode, so every downstream
-/// stage sees the linked bytes and decode-once still holds. Programs
-/// without relocations skip resolution; anything unresolvable is a fatal
-/// error (never a silent placeholder fd or address).
+/// CO-RE relocations resolve before linking, and map-fd and data relocations
+/// resolve before decode. Anything unresolvable is a fatal error, never a
+/// silent placeholder offset, fd, or address.
 fn load_decoded_with_maps(
     path: &Path,
     descs: &[ebpf_vm::MapDesc],
+    target_btf: Option<&PathBuf>,
 ) -> anyhow::Result<Vec<DecodedProgram>> {
     let table = map_name_table(descs)?;
-    load_programs(path)?
+    let mut programs = load_programs(path)?;
+    let target = target_btf
+        .map(|target_path| {
+            let bytes = fs::read(target_path)
+                .with_context(|| format!("reading target BTF file `{}`", target_path.display()))?;
+            if bytes.starts_with(&[0x9f, 0xeb]) || bytes.starts_with(&[0xeb, 0x9f]) {
+                ebpf_elf::parse_btf_section(&bytes)
+                    .with_context(|| format!("parsing target BTF file `{}`", target_path.display()))
+            } else {
+                ebpf_elf::parse_btf(&bytes)
+                    .with_context(|| format!("parsing target BTF file `{}`", target_path.display()))
+            }
+        })
+        .transpose()?;
+    if programs.iter().any(|prog| !prog.core_relocations.is_empty()) {
+        let target = target.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("unresolved CO-RE relocations: --target-btf is required")
+        })?;
+        let bytes =
+            fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
+        let local = ebpf_elf::parse_btf(&bytes)
+            .with_context(|| format!("parsing local BTF from `{}`", path.display()))?;
+        for prog in &mut programs {
+            prog.resolve_core_relocs(&local, target).with_context(|| {
+                format!("resolving CO-RE relocations for program `{}`", prog.name)
+            })?;
+        }
+    }
+    programs
         .into_iter()
         .map(|mut prog| {
             let mut call_sites = Vec::new();
@@ -393,7 +437,7 @@ fn cmd_verify(
     trace: bool,
     max_iterations: usize,
     max_loop_steps: u64,
-    maps: Option<&PathBuf>,
+    link: LinkOptions<'_>,
     packet: Option<&PathBuf>,
     packet_len: Option<usize>,
 ) -> anyhow::Result<()> {
@@ -406,7 +450,7 @@ fn cmd_verify(
         None => packet_len,
     };
 
-    let descs = load_maps(maps)?;
+    let descs = load_maps(link.maps)?;
     let base_config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
         maps: descs.clone(),
@@ -416,7 +460,7 @@ fn cmd_verify(
         call_sites: Vec::new(),
     };
 
-    for prog in &load_decoded_with_maps(path, &descs)? {
+    for prog in &load_decoded_with_maps(path, &descs, link.target_btf)? {
         // Staged data length rides per program (sections live on the
         // metadata, not the flags); empty means unstaged (`None`).
         let staged = stage_data(&prog.meta);
@@ -462,10 +506,10 @@ const DEFAULT_MAX_STEPS: usize = 1_000_000;
 /// With `--trace`, steps are printed directly (instruction plus changed
 /// registers) instead of the final outcome. `maps` installs a map store when
 /// present.
-fn cmd_run(path: &Path, trace: bool, maps: Option<&PathBuf>) -> anyhow::Result<()> {
+fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()> {
     use ebpf_vm::StepResult;
-    let descs = load_maps(maps)?;
-    let programs = load_decoded_with_maps(path, &descs)?;
+    let descs = load_maps(link.maps)?;
+    let programs = load_decoded_with_maps(path, &descs, link.target_btf)?;
     let stores = if descs.is_empty() {
         Vec::new()
     } else {
@@ -535,7 +579,7 @@ fn cmd_xdp(
     path: &Path,
     packet_path: &Path,
     trace: bool,
-    maps: Option<&PathBuf>,
+    link: LinkOptions<'_>,
     max_iterations: usize,
     max_loop_steps: u64,
 ) -> anyhow::Result<()> {
@@ -544,7 +588,7 @@ fn cmd_xdp(
         .with_context(|| format!("reading packet file `{}`", packet_path.display()))?;
     let config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
-        maps: load_maps(maps)?,
+        maps: load_maps(link.maps)?,
         packet_len: Some(packet.len()),
         data_len: None,
         max_loop_steps: Some(max_loop_steps),
@@ -558,7 +602,7 @@ fn cmd_xdp(
         ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
     };
 
-    for prog in load_decoded_with_maps(path, &config.maps)? {
+    for prog in load_decoded_with_maps(path, &config.maps, link.target_btf)? {
         let staged = stage_data(&prog.meta);
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
@@ -664,7 +708,7 @@ fn packet_annotation(vm: &ebpf_vm::Vm, pc: usize, packet: &[u8]) -> String {
 fn cmd_optimize(path: &Path, output: &Path) -> anyhow::Result<()> {
     // No `--maps` here: any relocation is unresolvable, so linking with an
     // empty table turns it into a loud error instead of a silent fd-0 run.
-    let programs = load_decoded_with_maps(path, &[])?;
+    let programs = load_decoded_with_maps(path, &[], None)?;
     let [prog] = programs.as_slice() else {
         anyhow::bail!("optimize expects a single program, found {}", programs.len());
     };
@@ -720,13 +764,18 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect { input } => cmd_inspect(&input.path),
         Command::Disasm { input } => cmd_disasm(&input.path),
         Command::Cfg { input, dot } => cmd_cfg(&input.path, *dot),
-        Command::Run { input, trace, maps } => cmd_run(&input.path, *trace, maps.as_ref()),
+        Command::Run { input, trace, maps, target_btf } => cmd_run(
+            &input.path,
+            *trace,
+            LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
+        ),
         Command::Verify {
             input,
             trace,
             max_iterations,
             max_loop_steps,
             maps,
+            target_btf,
             packet,
             packet_len,
         } => cmd_verify(
@@ -734,12 +783,19 @@ fn main() -> anyhow::Result<()> {
             *trace,
             *max_iterations,
             *max_loop_steps,
-            maps.as_ref(),
+            LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
             packet.as_ref(),
             *packet_len,
         ),
-        Command::Xdp { input, packet, trace, maps, max_iterations, max_loop_steps } => {
-            cmd_xdp(&input.path, packet, *trace, maps.as_ref(), *max_iterations, *max_loop_steps)
+        Command::Xdp { input, packet, trace, maps, target_btf, max_iterations, max_loop_steps } => {
+            cmd_xdp(
+                &input.path,
+                packet,
+                *trace,
+                LinkOptions { maps: maps.as_ref(), target_btf: target_btf.as_ref() },
+                *max_iterations,
+                *max_loop_steps,
+            )
         }
         Command::Optimize { input, output } => cmd_optimize(&input.path, output),
     }

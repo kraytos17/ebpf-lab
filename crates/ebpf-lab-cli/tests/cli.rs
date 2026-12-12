@@ -446,6 +446,88 @@ fn verify_and_run_debug_object() {
 }
 
 #[test]
+fn core_relocations_are_required_and_applied_before_execution() {
+    let program = fixture("core_local.o");
+    let target = fixture("core_target.o");
+    let packet = fixture("pkt_ipv4_tcp.pkt");
+    let output = temp_out("core-optimize");
+
+    for args in [
+        vec!["run", program.to_str().unwrap()],
+        vec!["verify", program.to_str().unwrap()],
+        vec!["xdp", program.to_str().unwrap(), packet.to_str().unwrap()],
+        vec!["optimize", program.to_str().unwrap(), "-o", output.to_str().unwrap()],
+    ] {
+        let result = cli().args(&args).output().unwrap();
+        assert!(!result.status.success(), "unresolved CO-RE must fail: {args:?}");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains("CO-RE") && err.contains("--target-btf"), "stderr: {err}");
+    }
+    assert!(!output.exists(), "unresolved CO-RE must not write bytecode");
+
+    // The target moves pid from byte offset 0 to byte offset 8.
+    let run = run_ok(&["run", program.to_str().unwrap(), "--target-btf", target.to_str().unwrap()]);
+    assert!(run.contains("exit: 8"), "relocated run: {run}");
+    let verify = run_ok(&[
+        "verify",
+        "--trace",
+        program.to_str().unwrap(),
+        "--target-btf",
+        target.to_str().unwrap(),
+    ]);
+    let trace: serde_json::Value = serde_json::from_str(&verify).unwrap();
+    assert_eq!(trace[0]["regs"][0]["range"], serde_json::json!([8, 8]));
+    let xdp = run_ok(&[
+        "xdp",
+        program.to_str().unwrap(),
+        packet.to_str().unwrap(),
+        "--target-btf",
+        target.to_str().unwrap(),
+    ]);
+    assert!(xdp.contains("(8)"), "relocated xdp: {xdp}");
+
+    // Raw BTF has no ELF wrapper, as with /sys/kernel/btf/vmlinux.
+    let target_bytes = fs::read(&target).unwrap();
+    let start = target_bytes.windows(4).position(|bytes| bytes == [0x9f, 0xeb, 1, 0]).unwrap();
+    let header = &target_bytes[start..];
+    let word = |offset| {
+        usize::try_from(u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap())).unwrap()
+    };
+    let end = start + word(4) + word(16) + word(20);
+    let raw_target = temp_out("core-raw-btf");
+    fs::write(&raw_target, &target_bytes[start..end]).unwrap();
+    let raw_run =
+        run_ok(&["run", program.to_str().unwrap(), "--target-btf", raw_target.to_str().unwrap()]);
+    assert!(raw_run.contains("exit: 8"), "raw BTF run: {raw_run}");
+    fs::remove_file(raw_target).unwrap();
+}
+
+#[test]
+fn core_relocation_reports_invalid_target() {
+    let program = fixture("core_local.o");
+    for command in ["run", "verify", "xdp"] {
+        let mut cmd = cli();
+        cmd.arg(command).arg(&program);
+        if command == "xdp" {
+            cmd.arg(fixture("pkt_ipv4_tcp.pkt"));
+        }
+        let result = cmd.arg("--target-btf").arg(fixture("reloc_map_lookup.o")).output().unwrap();
+        assert!(!result.status.success(), "missing target BTF must fail for {command}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("target BTF"));
+
+        let mut cmd = cli();
+        cmd.arg(command).arg(&program);
+        if command == "xdp" {
+            cmd.arg(fixture("pkt_ipv4_tcp.pkt"));
+        }
+        let result = cmd.arg("--target-btf").arg(fixture("reloc_btf.o")).output().unwrap();
+        assert!(!result.status.success(), "incompatible target must fail for {command}");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains("CO-RE target not found"), "stderr: {err}");
+    }
+}
+
+#[test]
 fn verify_links_relocs_with_named_maps() {
     let out = run_ok(&[
         "verify",
