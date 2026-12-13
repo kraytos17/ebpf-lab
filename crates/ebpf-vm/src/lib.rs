@@ -187,7 +187,8 @@ impl HelperRegistry {
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
-    /// `bpf_redirect` = 23, `bpf_redirect_map` = 51, `bpf_csum_diff` = 28,
+    /// `bpf_redirect` = 23, `bpf_redirect_map` = 51,
+    /// `bpf_redirect_neigh` = 152, `bpf_csum_diff` = 28,
     /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
     /// `bpf_xdp_adjust_head` = 44, `bpf_xdp_adjust_tail` = 65,
     /// `bpf_loop` = 181).
@@ -210,6 +211,7 @@ impl HelperRegistry {
         r.insert(181, helper_bpf_loop);
         r.insert(23, helper_bpf_redirect);
         r.insert(51, helper_bpf_redirect_map);
+        r.insert(152, helper_bpf_redirect_neigh);
         r.insert(28, helper_csum_diff);
         r.insert(44, helper_xdp_adjust_head);
         r.insert(65, helper_xdp_adjust_tail);
@@ -467,6 +469,17 @@ fn helper_bpf_redirect(vm: &mut Vm) -> StepResult {
 /// verifier proves the devmap-fd shape, so unverified runs fail soft
 /// with 4, never fault.
 fn helper_bpf_redirect_map(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = 4;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_redirect_neigh` (func 152): no interfaces or neighbour
+/// subsystem in the lab — any ifindex/params/len/flags succeed with
+/// `XDP_REDIRECT`, matching the verifier's exact-4 range. Arguments
+/// are ignored (never read): the verifier proves the null-params
+/// shape, so unverified runs fail soft with 4, never fault.
+fn helper_bpf_redirect_neigh(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = 4;
     vm.pc += 1;
     StepResult::Continue
@@ -1776,6 +1789,15 @@ mod tests {
         // a verifier-time check, so the runtime ignores arguments and
         // fails soft exactly like `redirect`.
         let prog = [w(0x85, 0, 0, 0, 51), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_builtins(&prog), Ok(4));
+    }
+
+    #[test]
+    fn redirect_neigh_returns_xdp_redirect() {
+        // `call 152; exit` on zeroed regs yields 4: the null-params
+        // shape is a verifier-time check, so the runtime ignores
+        // arguments and fails soft exactly like `redirect`.
+        let prog = [w(0x85, 0, 0, 0, 152), w(0x95, 0, 0, 0, 0)];
         assert_eq!(run_builtins(&prog), Ok(4));
     }
 

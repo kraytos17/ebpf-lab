@@ -151,6 +151,15 @@ pub enum VerifyError {
         /// PC of the call instruction.
         pc: usize,
     },
+    /// Malformed neighbour redirect: a non-scalar ifindex, non-null
+    /// params, non-zero plen, or non-zero flags. The null-params form
+    /// is the only shape the lab models, so everything else rejects
+    /// fail-closed rather than blessing dead config.
+    #[error("invalid redirect_neigh at pc {pc}")]
+    InvalidRedirectNeigh {
+        /// PC of the call instruction.
+        pc: usize,
+    },
     /// Malformed `bpf_loop` call: nonzero `flags`, a non-exact or
     /// unbounded iteration count, an unlinked callback target, or a
     /// non-stack callback context. The loop must name a statically

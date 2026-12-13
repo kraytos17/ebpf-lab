@@ -851,6 +851,43 @@ impl HelperSignature for RedirectMap {
     }
 }
 
+/// `bpf_redirect_neigh` (func 152): `r1` = ifindex, `r2` = params
+/// (must be null), `r3` = plen (must be 0 with null params), `r4` =
+/// flags (reserved, must be 0). Only the uapi null-params form
+/// verifies — the lab has no struct-pointer discipline, so any
+/// non-null params reject fail-closed. On success the packet
+/// redirects, so the fallthrough state is exact `XDP_REDIRECT` (4),
+/// like the other redirect helpers. No `may_write_memory` override
+/// (pure, like its neighbors).
+#[derive(Debug, Clone, Copy)]
+pub struct RedirectNeigh;
+
+impl HelperSignature for RedirectNeigh {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        match &state.regs[Reg(1).index()] {
+            RegType::Scalar(_) => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 1 }),
+            _ => return Err(VerifyError::InvalidRedirectNeigh { pc }),
+        }
+        match &state.regs[Reg(2).index()] {
+            RegType::Scalar(Range::Interval { lo, hi }) if lo == hi && *lo == 0 => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 2 }),
+            _ => return Err(VerifyError::InvalidRedirectNeigh { pc }),
+        }
+        match &state.regs[Reg(3).index()] {
+            RegType::Scalar(Range::Interval { lo, hi }) if lo == hi && *lo == 0 => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 3 }),
+            _ => return Err(VerifyError::InvalidRedirectNeigh { pc }),
+        }
+        match &state.regs[Reg(4).index()] {
+            RegType::Scalar(Range::Interval { lo, hi }) if lo == hi && *lo == 0 => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 4 }),
+            _ => return Err(VerifyError::InvalidRedirectNeigh { pc }),
+        }
+        Ok(RegType::Scalar(Range::exact(4)))
+    }
+}
+
 /// Registry of known helper signatures, keyed by helper id.
 ///
 /// Zero-sized: lookups are a `match` over `&'static` instances, so there
@@ -862,7 +899,8 @@ pub struct HelperSignatureRegistry;
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
     /// tail call, prandom, ktime, printk, smp id, redirect, redirect
-    /// map, csum diff, csum replace, xdp adjust head, xdp adjust tail).
+    /// map, csum diff, csum replace, xdp adjust head, xdp adjust tail,
+    /// redirect neigh).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -886,6 +924,7 @@ impl HelperSignatureRegistry {
         static DELETE: MapDelete = MapDelete;
         static TAILCALL: TailCall = TailCall;
         static REDIRECTMAP: RedirectMap = RedirectMap;
+        static REDIRECTNEIGH: RedirectNeigh = RedirectNeigh;
         match func {
             1 => Some(&LOOKUP),
             2 => Some(&UPDATE),
@@ -897,6 +936,7 @@ impl HelperSignatureRegistry {
             8 => Some(&SMP),
             23 => Some(&REDIRECT),
             51 => Some(&REDIRECTMAP),
+            152 => Some(&REDIRECTNEIGH),
             28 => Some(&CSUMDIFF),
             10 => Some(&L3REPLACE),
             11 => Some(&L4REPLACE),
@@ -3314,6 +3354,56 @@ mod tests {
         assert_eq!(fuzzy.regs[0], RegType::Scalar(Range::exact(4)));
     }
 
+    /// Redirect-neigh transfer: scalar ifindex plus exact-0
+    /// params/plen/flags falls through `r0` exact 4; every other
+    /// shape rejects with its own variant (non-null params have no
+    /// struct-pointer discipline, nonzero flags contradict the uapi
+    /// reservation).
+    #[test]
+    fn redirect_neigh_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 152 };
+        // Valid shape: fallthrough `r0` is exact 4.
+        let mut state = VerifierState::initial_xdp(Some(64), Vec::new());
+        state.regs[1] = RegType::Scalar(Range::exact(1));
+        state.regs[2] = RegType::Scalar(Range::exact(0));
+        state.regs[3] = RegType::Scalar(Range::exact(0));
+        state.regs[4] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(4)));
+        // Non-null params have no struct discipline: reject.
+        let mut params = VerifierState::initial_xdp(Some(64), Vec::new());
+        params.regs[1] = RegType::Scalar(Range::exact(1));
+        params.regs[2] = RegType::StackPtr { offset: -8 };
+        params.regs[3] = RegType::Scalar(Range::exact(24));
+        params.regs[4] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut params, helpers).unwrap_err(),
+            VerifyError::InvalidRedirectNeigh { .. }
+        ));
+        // Nonzero flags contradict the uapi reservation: reject.
+        let mut flags = VerifierState::initial_xdp(Some(64), Vec::new());
+        flags.regs[1] = RegType::Scalar(Range::exact(1));
+        flags.regs[2] = RegType::Scalar(Range::exact(0));
+        flags.regs[3] = RegType::Scalar(Range::exact(0));
+        flags.regs[4] = RegType::Scalar(Range::exact(1));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut flags, helpers).unwrap_err(),
+            VerifyError::InvalidRedirectNeigh { .. }
+        ));
+        // Uninitialized ifindex reads as uninitialized.
+        let mut plain = VerifierState::initial();
+        plain.regs[2] = RegType::Scalar(Range::exact(0));
+        plain.regs[3] = RegType::Scalar(Range::exact(0));
+        plain.regs[4] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
+            VerifyError::UninitRegister { reg: 1, .. }
+        ));
+    }
+
     /// `bpf_loop` with an exact trip count verifies the callback with the
     /// index range, composes `nr x body` into `loop_costs`, and returns
     /// the count range: `r0` is `[0, nr]`, the stack context passes
@@ -3515,12 +3605,12 @@ mod tests {
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
     /// is 8, redirect is 23, redirect map is 51, csum diff is 28,
     /// csum replace is 10/11, xdp adjust head is 44, xdp adjust tail
-    /// is 65. The stale 43 stays dead so a typo'd id cannot silently
-    /// revive the old numbering.
+    /// is 65, redirect neigh is 152. The stale 43 stays dead so a
+    /// typo'd id cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 65] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 65, 152] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");

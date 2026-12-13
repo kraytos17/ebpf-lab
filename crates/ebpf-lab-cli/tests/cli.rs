@@ -160,6 +160,26 @@ fn disasm_verify_run_bpf_loop() {
 }
 
 #[test]
+fn disasm_verify_run_xdp_redirect_neigh() {
+    // `tx` redirects with null params (exits 4); `badflags` sets the
+    // reserved flags to 1 and rejects with the redirect_neigh variant.
+    let out = run_ok(&["disasm", &fixture("redirect_neigh.o").to_string_lossy()]);
+    assert!(out.contains("call 152"), "out: {out}");
+    let out = run_ok(&["verify", &fixture("redirect_neigh.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("invalid redirect_neigh"), "out: {out}");
+    let out = run_ok(&["run", &fixture("redirect_neigh.o").to_string_lossy()]);
+    assert_eq!(out.matches("exit: 4").count(), 2, "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("redirect_neigh.o").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+    ]);
+    assert!(out.contains("XDP_REDIRECT (4)"), "out: {out}");
+    assert!(out.contains("invalid redirect_neigh"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_run_xdp_redirect() {
     // No packet, no maps: the helper touches neither. `xdp` renders the
     // redirect disposition the exit code already encodes.
