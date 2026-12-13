@@ -353,6 +353,9 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
         // offset-shift and `Top`-degradation paths.
         1 => (arb_reg(), Just(10u8))
             .prop_map(|(dst, src)| Raw { op: 0xbf, dst, src, off: 0, imm: 0 }),
+        // Tail call with no maps staged: exact fds miss, fuzzy fds fall
+        // through with `r0 = 0` — MemError-freedom holds either way.
+        1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 12 }),
         1 => (arb_reg(), arb_mem_base(), arb_stack_off())
             .prop_map(|(dst, base, off)| Raw { op: 0x79, dst, src: base, off, imm: 0 }),
         // Narrow loads/stores + immediate stores: width and alignment

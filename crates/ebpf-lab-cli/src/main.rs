@@ -348,6 +348,23 @@ fn attach_btf_layouts(path: &Path, descs: &mut [ebpf_vm::MapDesc]) -> anyhow::Re
     Ok(())
 }
 
+/// Stage every linked entry as a tail-call target, lowered once by the
+/// callee. Empty when no prog-array map is staged, so plain runs pay
+/// nothing for the table build.
+fn tail_table(programs: &[DecodedProgram], has_prog_array: bool) -> Vec<ebpf_vm::TailProgram> {
+    if !has_prog_array {
+        return Vec::new();
+    }
+    programs
+        .iter()
+        .map(|prog| ebpf_vm::TailProgram {
+            insns: prog.insns.clone(),
+            rodata: stage_data(&prog.meta),
+            writable: stage_writable_data(&prog.meta),
+        })
+        .collect()
+}
+
 /// Load, link, then decode every program in `path`.
 ///
 /// CO-RE relocations resolve before linking, and map-fd and data relocations
@@ -627,6 +644,10 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
     let mut descs = load_maps(link.maps)?;
     attach_btf_layouts(path, &mut descs)?;
     let programs = load_decoded_with_maps(path, &descs, link.target_btf)?;
+    // Tail-call targets: every linked entry, lowered once (empty when no
+    // prog-array map is staged, so plain runs pay nothing).
+    let has_prog_array = descs.iter().any(|d| d.map_type == ebpf_vm::MapType::ProgArray);
+    let tail_programs = tail_table(&programs, has_prog_array);
     let stores = if descs.is_empty() {
         Vec::new()
     } else {
@@ -651,6 +672,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
         };
 
         vm.install_subprogram_calls(&call_sites);
+        vm.install_tail_programs(tail_programs.clone());
         if !staged.is_empty() {
             vm.install_rodata(staged);
         }
@@ -724,13 +746,16 @@ fn cmd_xdp(
         call_sites: Vec::new(),
     };
 
+    let programs = load_decoded_with_maps(path, &config.maps, link.target_btf)?;
+    let has_prog_array = config.maps.iter().any(|d| d.map_type == ebpf_vm::MapType::ProgArray);
+    let tail_programs = tail_table(&programs, has_prog_array);
     let descs = config.maps.clone();
     let stores = if descs.is_empty() {
         Vec::new()
     } else {
         ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
     };
-    for prog in load_decoded_with_maps(path, &config.maps, link.target_btf)? {
+    for prog in programs {
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
         let call_sites = match merge_call_sites(&prog, link.call_sites) {
@@ -763,6 +788,7 @@ fn cmd_xdp(
         };
 
         vm.install_subprogram_calls(&call_sites);
+        vm.install_tail_programs(tail_programs.clone());
         if !staged.is_empty() {
             vm.install_rodata(staged);
         }

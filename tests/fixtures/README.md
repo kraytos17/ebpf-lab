@@ -64,6 +64,7 @@ the raw decoder).
 | `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
 | `btf_typed_map.o` | 2 × 9 slots (2 × 8insns) | Clang `-O2 -g` XDP prog with two entries sharing one `my_map` hash map (8 B value: two `__u32` struct members); one `R_BPF_64_64` reloc per entry at slot 2 | 0 (empty-map miss → early exit) | BTF member bounds: the in-member entry (`offsets 0, 4`) verifies, the cross-member twin (`offset 2`) rejects with `MapMemberOutOfBounds` before alignment; size mismatch with `maps_named.json` `value_size` is a fatal config error. Generated with clang 23.1.5 from `btf_typed_map.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `fetch_add.o` | 2 × 7 slots (2 × 6insns) | Clang `-O2` XDP prog with two entries, each double-fetching a zeroed `.bss` counter (`wcounter`/`dcounter`) via `R_BPF_64_64` relocs; W entry exits 5, DW entry exits 7 | 5 and 7 | Fetch-returning atomics: the old value returns into the addend register (second fetch reuses updated memory plus the first result). Generated with clang 23.1.7 from `fetch_add.c` below; fuzz corpus excludes it (`*.bin` only) |
+| `tail_call.o` | 3 entries (5/2/5 insns) | Clang `-O2` XDP prog: `try` tail-calls index 0 (`target`, exits 7), `miss` tail-calls past-the-table index 5 and falls through (exits 1); one `R_BPF_64_64` reloc per calling entry at slot 0 | 7, 7, 1 | Prog-array dispatch: `maps_tail.json` maps key 0 to the target position; a zeroed slot would read as entry 0, so the miss uses a past-the-table value. Generated with clang 23.1.7 from `tail_call.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -251,6 +252,49 @@ xdp_dw(void *ctx) {
 }
 ```
 
+`tail_call.c` → `tail_call.o` (`-O2`; the map type bytes are inert —
+linking is name-based — so `.type = 3` documents intent only; the
+runtime reads the kind from `maps_tail.json`):
+
+```c
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+
+struct bpf_map_def {
+    __u32 type;
+    __u32 key_size;
+    __u32 value_size;
+    __u32 max_entries;
+};
+
+struct bpf_map_def __attribute__((section(".maps"), used)) jmp_table = {
+    .type = 3 /* BPF_MAP_TYPE_PROG_ARRAY */,
+    .key_size = 4,
+    .value_size = 4,
+    .max_entries = 8,
+};
+
+static void (*bpf_tail_call)(void *ctx, void *map, __u32 index) = (void *)12;
+
+__attribute__((section("xdp/try"), used))
+int xdp_try(void *ctx) {
+    bpf_tail_call(ctx, &jmp_table, 0);
+    return 1;
+}
+
+__attribute__((section("xdp/target"), used))
+int xdp_target(void *ctx) {
+    (void)ctx;
+    return 7;
+}
+
+__attribute__((section("xdp/miss"), used))
+int xdp_miss(void *ctx) {
+    bpf_tail_call(ctx, &jmp_table, 5);
+    return 1;
+}
+```
+
 `btf_typed_map.c` → `btf_typed_map.o` (`-O2 -g`; `-g` keeps `.BTF` so
 the loader can stage the `my_val` struct layout; `lossy_*` casts keep
 clang from folding the map-fd `ld_imm_dw` reloc slot away):
@@ -321,6 +365,7 @@ stack:     mov r1, 42 / *(dw *)(r10 + -8) = r1 / r0 = *(dw *)(r10 + -8) / exit
 - Fuzz seeds: all thirty-seven `.bin` programs, via `fuzz/build.rs`
 - `maps_example.json`: `--maps` demo (fd 1 hash + fd 2 array with initial values)
 - `maps_named.json`: `--maps` link demo (fd 1 hash named `my_map`, empty) for `reloc_map_lookup.o`
+- `maps_tail.json`: `--maps` prog-array demo (fd 1, key 0 → target entry, key 5 → past-the-table) for `tail_call.o`
 
 ## Adding a fixture
 

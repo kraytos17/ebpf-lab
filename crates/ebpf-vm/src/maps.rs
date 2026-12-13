@@ -33,6 +33,10 @@ pub enum MapType {
     Hash,
     /// Fixed-size index-addressed array (keys must be 4 bytes).
     Array,
+    /// Program array for tail calls: index-addressed like `Array`, but
+    /// values are 4-byte program indices and only `lookup` is meaningful
+    /// (updates share the array path; the tail-call helper reads them).
+    ProgArray,
     /// Hash map with least-recently-used eviction at capacity.
     LruArray,
 }
@@ -43,6 +47,7 @@ impl fmt::Display for MapType {
         match self {
             Self::Hash => write!(f, "hash"),
             Self::Array => write!(f, "array"),
+            Self::ProgArray => write!(f, "prog_array"),
             Self::LruArray => write!(f, "lru_array"),
         }
     }
@@ -284,6 +289,18 @@ pub enum MapStore {
         /// One `value_size`-byte slot per index.
         data: Vec<Vec<u8>>,
     },
+    /// Tail-call program indices, stored exactly like `Array` slots (the
+    /// helper interprets the 4-byte values; updates share the array path).
+    ///
+    /// Lab simplification (like `Array`'s zeroed delete): zero-initialized
+    /// slots read as entry 0 rather than faulting as the kernel's `NULL`
+    /// would — point a slot past the staged table for a guaranteed miss.
+    ProgArray {
+        /// Static description.
+        desc: MapDesc,
+        /// One 4-byte program-index slot per key.
+        data: Vec<Vec<u8>>,
+    },
     /// Hash map evicting least-recently-used keys at capacity.
     ///
     /// Key bytes are shared by reference count: `data`, `stamps`, and
@@ -330,6 +347,12 @@ impl MapStore {
                 desc.fd, desc.key_size
             )));
         }
+        if desc.map_type == MapType::ProgArray && (desc.key_size != 4 || desc.value_size != 4) {
+            return Err(MapError::InvalidDesc(format!(
+                "prog_array fd {} needs key_size 4 and value_size 4, got {}/{}",
+                desc.fd, desc.key_size, desc.value_size
+            )));
+        }
 
         let mut initial: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(desc.initial.len());
         for (k, v) in &desc.initial {
@@ -360,6 +383,14 @@ impl MapStore {
                 }
                 Ok(Self::Array { desc, data })
             }
+            MapType::ProgArray => {
+                let mut data = vec![vec![0u8; desc.value_size]; desc.max_entries];
+                for (k, v) in initial {
+                    let idx = array_index(&k, desc.max_entries)?;
+                    data[idx] = v;
+                }
+                Ok(Self::ProgArray { desc, data })
+            }
             MapType::LruArray => {
                 let mut data = HashMap::with_capacity(desc.max_entries);
                 let mut stamps = BTreeMap::new();
@@ -381,9 +412,10 @@ impl MapStore {
     #[must_use]
     pub const fn desc(&self) -> &MapDesc {
         match self {
-            Self::Hash { desc, .. } | Self::Array { desc, .. } | Self::LruArray { desc, .. } => {
-                desc
-            }
+            Self::Hash { desc, .. }
+            | Self::Array { desc, .. }
+            | Self::ProgArray { desc, .. }
+            | Self::LruArray { desc, .. } => desc,
         }
     }
 
@@ -397,7 +429,7 @@ impl MapStore {
         match self {
             Self::Hash { data, .. } => data.len(),
             Self::LruArray { data, .. } => data.len(),
-            Self::Array { desc, .. } => desc.max_entries,
+            Self::Array { desc, .. } | Self::ProgArray { desc, .. } => desc.max_entries,
         }
     }
 
@@ -405,9 +437,10 @@ impl MapStore {
     #[must_use]
     pub const fn capacity(&self) -> usize {
         match self {
-            Self::Hash { desc, .. } | Self::Array { desc, .. } | Self::LruArray { desc, .. } => {
-                desc.max_entries
-            }
+            Self::Hash { desc, .. }
+            | Self::Array { desc, .. }
+            | Self::ProgArray { desc, .. }
+            | Self::LruArray { desc, .. } => desc.max_entries,
         }
     }
 
@@ -417,7 +450,7 @@ impl MapStore {
         match self {
             Self::Hash { data, .. } => data.is_empty(),
             Self::LruArray { data, .. } => data.is_empty(),
-            Self::Array { .. } => false,
+            Self::Array { .. } | Self::ProgArray { .. } => false,
         }
     }
 
@@ -430,7 +463,7 @@ impl MapStore {
         self.check_key(key)?;
         match self {
             Self::Hash { data, .. } => Ok(data.get(key).map(Vec::as_slice)),
-            Self::Array { desc, data } => {
+            Self::Array { desc, data } | Self::ProgArray { desc, data } => {
                 let idx = array_index(key, desc.max_entries)?;
                 Ok(Some(data[idx].as_slice()))
             }
@@ -465,7 +498,7 @@ impl MapStore {
                 }
                 data.insert(key.to_vec(), value.to_vec());
             }
-            Self::Array { desc, data } => {
+            Self::Array { desc, data } | Self::ProgArray { desc, data } => {
                 let idx = array_index(key, desc.max_entries)?;
                 match flag {
                     // Array slots always "exist" (zero-initialized).
@@ -502,7 +535,7 @@ impl MapStore {
         self.check_key(key)?;
         match self {
             Self::Hash { data, .. } => data.remove(key).map(|_| ()).ok_or(MapError::KeyNotFound),
-            Self::Array { desc, data } => {
+            Self::Array { desc, data } | Self::ProgArray { desc, data } => {
                 let idx = array_index(key, desc.max_entries)?;
                 data[idx] = vec![0u8; desc.value_size];
                 Ok(())
@@ -819,8 +852,44 @@ mod tests {
     fn display_forms() {
         assert_eq!(MapType::Hash.to_string(), "hash");
         assert_eq!(MapType::Array.to_string(), "array");
+        assert_eq!(MapType::ProgArray.to_string(), "prog_array");
         assert_eq!(MapType::LruArray.to_string(), "lru_array");
         assert_eq!(hash_desc().to_string(), "fd 1 (hash: 4B keys, 8B values, cap 2)");
+    }
+
+    #[test]
+    fn prog_array_widths() {
+        fn prog_desc() -> MapDesc {
+            MapDesc {
+                fd: 3,
+                map_type: MapType::ProgArray,
+                key_size: 4,
+                value_size: 4,
+                max_entries: 4,
+                initial: BTreeMap::new(),
+                name: None,
+                btf_value: None,
+            }
+        }
+        // 4/4 widths build; anything else refuses.
+        let mut m = MapStore::new(prog_desc()).unwrap();
+        assert_eq!(m.len(), 4);
+        assert_eq!(
+            MapStore::new(MapDesc { key_size: 8, ..prog_desc() }).unwrap_err(),
+            MapError::InvalidDesc(
+                "prog_array fd 3 needs key_size 4 and value_size 4, got 8/4".to_string()
+            )
+        );
+        assert_eq!(
+            MapStore::new(MapDesc { value_size: 8, ..prog_desc() }).unwrap_err(),
+            MapError::InvalidDesc(
+                "prog_array fd 3 needs key_size 4 and value_size 4, got 4/8".to_string()
+            )
+        );
+        // Initial entries share the array path (indexed, 4-byte values).
+        m.update(&[2, 0, 0, 0], &[9, 0, 0, 0], 0).unwrap();
+        assert_eq!(m.lookup(&[2, 0, 0, 0]).unwrap(), Some([9, 0, 0, 0].as_slice()));
+        assert_eq!(m.lookup(&[0, 0, 0, 0]).unwrap(), Some([0, 0, 0, 0].as_slice()));
     }
 
     #[test]

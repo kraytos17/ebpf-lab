@@ -133,6 +133,15 @@ pub enum VerifyError {
         /// Offending descriptor value.
         fd: i64,
     },
+    /// Malformed tail call: initialized non-context `r1`, a non-`ProgArray`
+    /// exact fd, or a non-`Scalar` index. A runtime miss would fall through
+    /// safely, but these shapes can never take a valid jump, so they are
+    /// rejected fail-closed rather than blessing dead config.
+    #[error("invalid tail call at pc {pc}")]
+    InvalidTailCall {
+        /// PC of the call instruction.
+        pc: usize,
+    },
 
     /// Loop with no provable trip count.
     ///

@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-vm`: `MapType::ProgArray` with array-shared storage
+  (4-byte keys and values enforced) plus `Vm::TailProgram` staging.
+- `ebpf-vm`: `bpf_tail_call` (func 12) jumping across staged entries
+  with the entry frame reused and a 33-deep chain limit
+  (`TailCallDepthExceeded`); misses fall through with `r0 = 0`.
+- `ebpf-verifier`: `TailCall` transfer (context `r1`, prog-array fd,
+  scalar index; fallthrough `r0` exact 0) with the new
+  `InvalidTailCall` rejection for malformed shapes.
+- CLI: stage every linked entry for tail calls in `run` and `xdp`;
+  fixtures `tail_call.o` (taken exit 7, miss-fallthrough exit 1) and
+  `maps_tail.json` with disasm, verify, and run pins.
 - `ebpf-isa`: `Insn::FetchAdd` for `STX` fetch-returning atomic adds
   (opcodes `0xC3`/`0xDB` with `imm 1`); non-add atomic ops still fail
   with `DecodeError::UnsupportedAtomic`.

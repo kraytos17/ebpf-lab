@@ -229,10 +229,16 @@ impl HelperSignature for TracePrintk {
 /// to a descriptor (callers degrade to `Top`); `Ok(Some(fd))` for a single
 /// concrete value, as produced by `ldimm64` in practice.
 fn map_fd(state: &VerifierState, pc: usize) -> Result<Option<i64>, VerifyError> {
-    match &state.regs[Reg(1).index()] {
+    map_fd_in(state, Reg(1), pc)
+}
+
+/// `map_fd` reading the descriptor from an arbitrary register (tail calls
+/// take the map in `r2`, every other helper in `r1`).
+fn map_fd_in(state: &VerifierState, reg: Reg, pc: usize) -> Result<Option<i64>, VerifyError> {
+    match &state.regs[reg.index()] {
         RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => Ok(Some(*lo)),
         RegType::Scalar(_) => Ok(None),
-        RegType::NotInit => Err(VerifyError::UninitRegister { pc, reg: 1 }),
+        RegType::NotInit => Err(VerifyError::UninitRegister { pc, reg: reg.0 }),
         RegType::StackPtr { .. }
         | RegType::MapPtr { .. }
         | RegType::MaybeMapPtr { .. }
@@ -241,7 +247,7 @@ fn map_fd(state: &VerifierState, pc: usize) -> Result<Option<i64>, VerifyError> 
         | RegType::DataPtr { .. }
         | RegType::MutDataPtr { .. } => Err(VerifyError::TypeMismatch {
             pc,
-            register: 1,
+            register: reg.0,
             expected: "scalar file descriptor",
             found: "pointer",
         }),
@@ -364,6 +370,44 @@ impl HelperSignature for MapDelete {
     }
 }
 
+/// `bpf_tail_call` (func 12): `r1` = ctx, `r2` = prog-array fd,
+/// `r3` = index.
+///
+/// A hit never returns, so the fallthrough state is exactly `r0 = 0`
+/// (the runtime miss value) — even for a fuzzy fd, since a taken jump
+/// cannot reach the fallthrough. The target entries are verified
+/// standalone, so the call site only pins the shapes that make the jump
+/// land in a verified state: context in `r1`, a `ProgArray` fd, and an
+/// initialized scalar index. Loop-contained tail calls are accepted: a
+/// taken jump leaves the loop (the fallthrough trip bound still holds)
+/// and the runtime 33-deep chain limit bounds ping-pong.
+#[derive(Debug, Clone, Copy)]
+pub struct TailCall;
+
+impl HelperSignature for TailCall {
+    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        if !matches!(state.regs[Reg(1).index()], RegType::XdpMdPtr) {
+            ensure_init(state, Reg(1), pc)?;
+            return Err(VerifyError::InvalidTailCall { pc });
+        }
+        let Some(fd) = map_fd_in(state, Reg(2), pc)? else {
+            return Ok(RegType::Scalar(Range::exact(0)));
+        };
+        let Some(desc) = map_desc(state, fd) else {
+            return Err(VerifyError::BadMapFd { pc, fd });
+        };
+        if desc.map_type != ebpf_vm::MapType::ProgArray {
+            return Err(VerifyError::InvalidTailCall { pc });
+        }
+        match &state.regs[Reg(3).index()] {
+            RegType::Scalar(_) => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 3 }),
+            _ => return Err(VerifyError::InvalidTailCall { pc }),
+        }
+        Ok(RegType::Scalar(Range::exact(0)))
+    }
+}
+
 /// Registry of known helper signatures, keyed by helper id.
 ///
 /// Zero-sized: lookups are a `match` over `&'static` instances, so there
@@ -374,7 +418,7 @@ pub struct HelperSignatureRegistry;
 
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
-    /// prandom, ktime, printk).
+    /// tail call, prandom, ktime, printk).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -389,10 +433,12 @@ impl HelperSignatureRegistry {
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
+        static TAILCALL: TailCall = TailCall;
         match func {
             1 => Some(&LOOKUP),
             2 => Some(&UPDATE),
             3 => Some(&DELETE),
+            12 => Some(&TAILCALL),
             43 => Some(&PRANDOM),
             5 => Some(&KTIME),
             6 => Some(&PRINTK),
@@ -2445,6 +2491,71 @@ mod tests {
             VerifyError::UninitStackRead { .. }
         ));
         assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
+    }
+
+    /// Tail-call transfer: context plus prog-array fd plus scalar index
+    /// verifies with `r0` exact 0 (a hit never returns); every malformed
+    /// shape rejects with its own variant.
+    #[test]
+    fn tail_call_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let prog_desc = || ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::ProgArray,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 8,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: None,
+        };
+        let hash_desc = || ebpf_vm::MapDesc { map_type: ebpf_vm::MapType::Hash, ..prog_desc() };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 12 };
+        // Valid shape: fallthrough `r0` is exact 0.
+        let mut state = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        state.regs[2] = RegType::Scalar(Range::exact(1));
+        state.regs[3] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
+        // Scalar `r1` is not a context: invalid, not uninitialized.
+        state.regs[1] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
+            VerifyError::InvalidTailCall { .. }
+        ));
+        // Uninitialized `r1` reads as uninitialized.
+        let mut plain = VerifierState::initial_with_maps(vec![None, Some(prog_desc())]);
+        plain.regs[2] = RegType::Scalar(Range::exact(1));
+        plain.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
+            VerifyError::UninitRegister { reg: 1, .. }
+        ));
+        // Non-prog-array fd and pointer index are malformed calls.
+        let mut hashy = VerifierState::initial_xdp(Some(64), vec![None, Some(hash_desc())]);
+        hashy.regs[2] = RegType::Scalar(Range::exact(1));
+        hashy.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut hashy, helpers).unwrap_err(),
+            VerifyError::InvalidTailCall { .. }
+        ));
+        let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        ptr_idx.regs[2] = RegType::Scalar(Range::exact(1));
+        ptr_idx.regs[3] = RegType::MapPtr { fd: 1 };
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
+            VerifyError::InvalidTailCall { .. }
+        ));
+        // Unknown exact fd rejects like the other map helpers.
+        let mut bad_fd = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        bad_fd.regs[2] = RegType::Scalar(Range::exact(99));
+        bad_fd.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
+            VerifyError::BadMapFd { .. }
+        ));
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by

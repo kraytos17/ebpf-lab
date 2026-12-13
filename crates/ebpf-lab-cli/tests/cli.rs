@@ -116,6 +116,36 @@ fn verify_and_run_fetch_add() {
 }
 
 #[test]
+fn disasm_shows_tail_call() {
+    let out = run_ok(&["disasm", &fixture("tail_call.o").to_string_lossy()]);
+    assert!(out.contains("call 12"), "out: {out}");
+}
+
+#[test]
+fn verify_and_run_tail_call() {
+    // `try` tail-calls index 0 (`target`, exits 7); `miss` jumps to a
+    // past-the-table index and falls through (exits 1). Zeroed slots
+    // would read as entry 0, so the miss uses a past-the-table value.
+    let out = run_ok(&[
+        "verify",
+        "--packet-len",
+        "64",
+        "--maps",
+        &fixture("maps_tail.json").to_string_lossy(),
+        &fixture("tail_call.o").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_tail.json").to_string_lossy(),
+        &fixture("tail_call.o").to_string_lossy(),
+    ]);
+    assert!(out.contains("exit: 7"), "out: {out}");
+    assert!(out.contains("exit: 1"), "out: {out}");
+}
+
+#[test]
 fn run_reports_exit_code() {
     let out = run_ok(&["run", &fixture("arith.bin").to_string_lossy()]);
     assert!(out.contains("exit: 30"), "out: {out}");

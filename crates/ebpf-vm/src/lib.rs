@@ -54,6 +54,13 @@ pub const NUM_REGS: usize = 11;
 /// `call_frames_match_stack_region` pins the local constants together.
 pub const MAX_CALL_FRAMES: usize = 8;
 
+/// Maximum chained tail calls before the interpreter stops.
+///
+/// Kernel parity (`MAX_TAIL_CALL_CNT`): each jump reuses the single entry
+/// frame, so unlike [`MAX_CALL_FRAMES`] this bounds a counter, not stack
+/// memory.
+pub const MAX_TAIL_CALLS: usize = 33;
+
 /// Execution failure.
 ///
 /// `#[non_exhaustive]` so later stages can add variants without breaking
@@ -99,6 +106,12 @@ pub enum VmError {
     #[error("subprogram call depth exceeds {limit} frames")]
     CallDepthExceeded {
         /// Maximum number of nested subprogram frames.
+        limit: usize,
+    },
+    /// Chained tail call depth exceeded.
+    #[error("tail call depth exceeds {limit} jumps")]
+    TailCallDepthExceeded {
+        /// Maximum number of chained tail calls.
         limit: usize,
     },
     /// Memory fault.
@@ -170,13 +183,15 @@ impl HelperRegistry {
     }
 
     /// Registry with the map helpers (`bpf_map_lookup_elem` = 1,
-    /// `bpf_map_update_elem` = 2, `bpf_map_delete_elem` = 3).
+    /// `bpf_map_update_elem` = 2, `bpf_map_delete_elem` = 3,
+    /// `bpf_tail_call` = 12).
     #[must_use]
     pub fn with_map_helpers() -> Self {
         let mut r = Self::default();
         r.insert(1, helper_map_lookup);
         r.insert(2, helper_map_update);
         r.insert(3, helper_map_delete);
+        r.insert(12, helper_tail_call);
         r
     }
 
@@ -290,6 +305,48 @@ fn helper_map_delete(vm: &mut Vm) -> StepResult {
     StepResult::Continue
 }
 
+/// `bpf_tail_call` (func 12): `r1` = ctx (preserved), `r2` = prog-array
+/// fd, `r3` = index.
+///
+/// Hit: the machine jumps to the indexed entry (same object, staged by
+/// [`Vm::install_tail_programs`]), reusing the entry frame — the call
+/// stack unwinds, `r10` resets to [`STACK_BASE`], and chained jumps stop
+/// at [`MAX_TAIL_CALLS`]. Miss (bad fd, wrong map type, OOB index, empty
+/// slot, unknown target): `r0 = 0` and execution falls through,
+/// kernel-style. Never errors on the map shape itself.
+fn helper_tail_call(vm: &mut Vm) -> StepResult {
+    let fd = vm.regs[Reg(2)];
+    let index = vm.regs[Reg(3)];
+    // The store borrow ends before the jump below mutates the machine.
+    let entry = vm
+        .map_store_mut(fd)
+        .and_then(|store| (store.desc().map_type == MapType::ProgArray).then_some(store))
+        .and_then(|store| {
+            let index = u32::try_from(index).ok()?;
+            let value = store.lookup(&index.to_le_bytes()).ok()??;
+            let target = u32::from_le_bytes(value.try_into().ok()?);
+            usize::try_from(target).ok()
+        });
+    let Some(target) = entry.filter(|&t| t < vm.tail_programs.len()) else {
+        vm.regs[Reg(0)] = 0;
+        vm.pc += 1;
+        return StepResult::Continue;
+    };
+    if vm.tail_depth == MAX_TAIL_CALLS {
+        return StepResult::Error(VmError::TailCallDepthExceeded { limit: MAX_TAIL_CALLS });
+    }
+    let staged = vm.tail_programs[target].clone();
+    vm.call_stack.clear();
+    vm.regs[Reg::FRAME_PTR] = STACK_BASE;
+    vm.insns = staged.insns;
+    vm.exec = staged.exec;
+    vm.pc = 0;
+    vm.memory.set_rodata(staged.rodata);
+    vm.memory.set_data(staged.writable);
+    vm.tail_depth += 1;
+    StepResult::Continue
+}
+
 /// Register file `r0`–`r10`.
 ///
 /// Indexed only by [`Reg`], so an out-of-range access is
@@ -359,6 +416,29 @@ pub struct Vm {
     maps: Vec<Option<MapStore>>,
     call_stack: Vec<usize>,
     call_sites: Vec<usize>,
+    tail_depth: usize,
+    tail_programs: Vec<TailEntry>,
+}
+
+/// One tail-call target staged by [`Vm::install_tail_programs`]: the
+/// entry's instructions plus its data images, lowered once at install.
+#[derive(Debug, Clone)]
+pub struct TailProgram {
+    /// Entry instructions (decoded).
+    pub insns: Vec<Insn>,
+    /// Staged read-only data image (empty when the entry carries none).
+    pub rodata: Vec<u8>,
+    /// Staged writable data image (empty when the entry carries none).
+    pub writable: Vec<u8>,
+}
+
+/// Lowered tail-call target (private: built by `install_tail_programs`).
+#[derive(Debug, Clone)]
+struct TailEntry {
+    insns: Vec<Insn>,
+    exec: Vec<ExecInsn>,
+    rodata: Vec<u8>,
+    writable: Vec<u8>,
 }
 
 impl Vm {
@@ -381,6 +461,8 @@ impl Vm {
             maps: Vec::new(),
             call_stack: Vec::new(),
             call_sites: Vec::new(),
+            tail_depth: 0,
+            tail_programs: Vec::new(),
         }
     }
 
@@ -413,6 +495,8 @@ impl Vm {
             maps,
             call_stack: Vec::new(),
             call_sites: Vec::new(),
+            tail_depth: 0,
+            tail_programs: Vec::new(),
         }
     }
 
@@ -432,6 +516,8 @@ impl Vm {
             maps: Vec::new(),
             call_stack: Vec::new(),
             call_sites: Vec::new(),
+            tail_depth: 0,
+            tail_programs: Vec::new(),
         }
     }
 
@@ -497,6 +583,27 @@ impl Vm {
         self.call_sites.clear();
         self.call_sites.extend_from_slice(calls);
         self.exec = load_with_subprogram_calls(&self.insns, &self.call_sites);
+    }
+
+    /// Stage tail-call targets: every entry of the running object, lowered
+    /// once, plus its data images (empty when an entry carries none).
+    ///
+    /// A taken tail call swaps these in wholesale (instructions, data,
+    /// frame); indices are positions in this table.
+    pub fn install_tail_programs(&mut self, programs: Vec<TailProgram>) {
+        self.tail_programs = programs
+            .into_iter()
+            .map(|target| {
+                let exec = load(&target.insns);
+                TailEntry {
+                    insns: target.insns,
+                    exec,
+                    rodata: target.rodata,
+                    writable: target.writable,
+                }
+            })
+            .collect();
+        self.tail_depth = 0;
     }
 
     /// Current program counter (decoded index).
@@ -997,6 +1104,88 @@ mod tests {
             w(0x95, 0, 0, 0, 0),
         ];
         assert_eq!(run_asm(&prog), Ok(7 + STACK_BASE));
+    }
+
+    /// Prog-array map for tail-call tests: fd 1, 4×4, `initial` maps
+    /// keys to entry indices.
+    fn tail_test_maps(initial: Vec<(u8, u8)>) -> Vec<MapDesc> {
+        use std::collections::BTreeMap;
+        let mut entries = BTreeMap::new();
+        for (key, target) in initial {
+            entries.insert(vec![key, 0, 0, 0], vec![target, 0, 0, 0]);
+        }
+        vec![MapDesc {
+            fd: 1,
+            map_type: MapType::ProgArray,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 4,
+            initial: entries,
+            name: None,
+            btf_value: None,
+        }]
+    }
+
+    fn tail_prog(words: &[[u8; 8]]) -> TailProgram {
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        TailProgram {
+            insns: decode_program(&bytes).expect("test prog decodes"),
+            rodata: Vec::new(),
+            writable: Vec::new(),
+        }
+    }
+
+    /// Caller shape: `r2` = fd, `r3` = index, `call 12`, fallthrough
+    /// returns 1. The `mov r2, 1` keeps every test on fd 1.
+    fn tail_caller(index: i32) -> Vec<[u8; 8]> {
+        vec![
+            w(0xb7, 2, 0, 0, 1),
+            w(0xb7, 3, 0, 0, index),
+            w(0x85, 0, 0, 0, 12),
+            w(0xb7, 0, 0, 0, 1),
+            w(0x95, 0, 0, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn tail_call_jumps_to_target() {
+        let target = vec![w(0xb7, 0, 0, 0, 7), w(0x95, 0, 0, 0, 0)];
+        let caller = tail_caller(0);
+        let bytes: Vec<u8> = caller.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_maps(insns, tail_test_maps(vec![(0, 0)])).expect("maps install");
+        vm.install_tail_programs(vec![tail_prog(&target), tail_prog(&caller)]);
+        assert_eq!(vm.run(10_000), Ok(7));
+    }
+
+    #[test]
+    fn tail_call_miss_falls_through() {
+        // Each miss shape (OOB index, past-the-table target, bad fd)
+        // falls through with `r0 = 0` overwritten by the next mov to 1.
+        let target = vec![w(0xb7, 0, 0, 0, 7), w(0x95, 0, 0, 0, 0)];
+        for (index, initial, fd) in
+            [(5, vec![(0, 0)], 1), (0, vec![(0, 9)], 1), (0, vec![(0, 0)], 99)]
+        {
+            let mut caller = tail_caller(index);
+            caller[0] = w(0xb7, 2, 0, 0, fd);
+            let bytes: Vec<u8> = caller.iter().flatten().copied().collect();
+            let insns = decode_program(&bytes).expect("test prog decodes");
+            let mut vm = Vm::new_with_maps(insns, tail_test_maps(initial)).expect("maps install");
+            vm.install_tail_programs(vec![tail_prog(&target), tail_prog(&caller)]);
+            assert_eq!(vm.run(10_000), Ok(1));
+        }
+    }
+
+    #[test]
+    fn tail_call_depth_exceeded() {
+        // Self-tail program: 33 jumps succeed, the 34th faults.
+        let caller = tail_caller(0);
+        let bytes: Vec<u8> = caller.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_maps(insns, tail_test_maps(vec![(0, 0)])).expect("maps install");
+        let entry = tail_prog(&caller);
+        vm.install_tail_programs(vec![entry]);
+        assert_eq!(vm.run(10_000), Err(VmError::TailCallDepthExceeded { limit: MAX_TAIL_CALLS }));
     }
 
     #[test]
