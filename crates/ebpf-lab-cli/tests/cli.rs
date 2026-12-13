@@ -244,6 +244,23 @@ fn disasm_verify_xdp_adjust_tail() {
 }
 
 #[test]
+fn disasm_verify_run_var_offset() {
+    // Variable packet index: two-sided narrowing builds `[0,7]`, the
+    // register add keeps the pointer, and the byte load exits 0.
+    let out = run_ok(&["disasm", &fixture("pkt_var_offset.bin").to_string_lossy()]);
+    assert!(out.contains("add r3, r2"), "out: {out}");
+    let out =
+        run_ok(&["verify", "--packet-len", "54", &fixture("pkt_var_offset.bin").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("pkt_var_offset.bin").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+    ]);
+    assert!(out.contains("xdp: XDP_ABORTED (0)"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_xdp_csum_replace() {
     // `l3` fixes the IPv4 checksum at 24, `l4` the TCP checksum at 50;
     // exit 0 renders as `XDP_ABORTED (0)` (packet fixed in place).

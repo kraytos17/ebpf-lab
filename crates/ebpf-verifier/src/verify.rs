@@ -1809,18 +1809,20 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                 }
             }
             // One delta serves every range-tracked pointer: the offset
-            // shift below only differs in the rebuilt variant.
-            let delta: Option<i64> = match src {
-                Operand::Imm(v) => Some(i64::from(v)),
+            // shift below only differs in the rebuilt variant. Ranged
+            // deltas shift the whole interval (sound by the `Range`
+            // operator laws); only exact scalars folded before.
+            let delta: Option<Range> = match src {
+                Operand::Imm(v) => Some(Range::exact(i64::from(v))),
                 Operand::Reg(r) => match state.regs[r.index()] {
-                    RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => Some(lo),
+                    RegType::Scalar(range @ Range::Interval { .. }) => Some(range),
                     _ => None,
                 },
             };
             if let Some(k) = delta {
                 let shifted = |offset: Range| match op {
-                    AluOp::Add => offset + Range::exact(k),
-                    _ => offset - Range::exact(k),
+                    AluOp::Add => offset + k,
+                    _ => offset - k,
                 };
                 let next = match state.regs[dst.index()] {
                     RegType::PacketPtr { offset } => {
@@ -3026,6 +3028,47 @@ mod tests {
             super::check_and_transfer(0, &store, &mut filled, helpers).unwrap_err(),
             VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
         );
+    }
+
+    /// Ranged-delta pointer arithmetic: `Add`/`Sub` on a range-tracked
+    /// pointer with an `Interval` delta shifts the whole offset
+    /// interval (sound by the `Range` operator laws); exact deltas
+    /// keep folding as before, and `Top` deltas still degrade.
+    #[test]
+    fn packet_ptr_add_ranged_delta() {
+        use ebpf_isa::insn::{AluOp, Insn, Operand};
+        use ebpf_isa::{Reg, Width};
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let add =
+            Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(3), src: Operand::Reg(Reg(2)) };
+        // `PacketPtr{0} + [0,7]` verifies to the shifted interval.
+        let mut state = VerifierState::initial_xdp(Some(64), Vec::new());
+        state.regs[3] = RegType::PacketPtr { offset: Range::exact(0) };
+        state.regs[2] = RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
+        super::check_and_transfer(0, &add, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[3], RegType::PacketPtr { offset: Range::Interval { lo: 0, hi: 7 } });
+        // `Sub` mirrors with interval subtraction.
+        let sub =
+            Insn::Alu { width: Width::B64, op: AluOp::Sub, dst: Reg(3), src: Operand::Reg(Reg(2)) };
+        let mut down = VerifierState::initial_xdp(Some(64), Vec::new());
+        down.regs[3] = RegType::PacketPtr { offset: Range::exact(10) };
+        down.regs[2] = RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
+        super::check_and_transfer(0, &sub, &mut down, helpers).unwrap();
+        assert_eq!(down.regs[3], RegType::PacketPtr { offset: Range::Interval { lo: 3, hi: 10 } });
+        // A `DataPtr` base rides the same shift.
+        let mut staged = VerifierState::initial_with_maps(Vec::new());
+        staged.data_len = Some(64);
+        staged.regs[3] = RegType::DataPtr { offset: Range::exact(4) };
+        staged.regs[2] = RegType::Scalar(Range::Interval { lo: 0, hi: 2 });
+        super::check_and_transfer(0, &add, &mut staged, helpers).unwrap();
+        assert_eq!(staged.regs[3], RegType::DataPtr { offset: Range::Interval { lo: 4, hi: 6 } });
+        // A `Top` delta still degrades instead of shifting.
+        let mut fuzzy = VerifierState::initial_xdp(Some(64), Vec::new());
+        fuzzy.regs[3] = RegType::PacketPtr { offset: Range::exact(0) };
+        fuzzy.regs[2] = RegType::Scalar(Range::Top);
+        super::check_and_transfer(0, &add, &mut fuzzy, helpers).unwrap();
+        assert_eq!(fuzzy.regs[3], RegType::Scalar(Range::Top));
     }
 
     /// Atomic-add transfer: the addend must be initialized, the old
