@@ -189,17 +189,30 @@ pub trait HelperSignature: Send + Sync {
     }
 }
 
-/// `bpf_get_prandom_u32` (func 43): pure, returns a `u32`.
+/// `bpf_get_prandom_u32` (func 7): pure, returns a `u32`.
 ///
 /// Modeled as `[0, i32::MAX]`: `i64` cannot represent the full `u32`
 /// range as signed, so this is a documented under-approximation that
 /// stays sound for the differential oracle (the VM uses `i64` too).
+/// The id follows the kernel uapi table (`linux/bpf.h`); every
+/// registered helper does, so clang-built callers link up.
 #[derive(Debug, Clone, Copy)]
 pub struct PrandomU32;
 
 impl HelperSignature for PrandomU32 {
     fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::Interval { lo: 0, hi: i64::from(i32::MAX) }))
+    }
+}
+
+/// `bpf_get_smp_processor_id` (func 8): the lab is single-CPU, so the
+/// return is exact 0 — the tightest range, and exactly what the VM runs.
+#[derive(Debug, Clone, Copy)]
+pub struct SmpProcessorId;
+
+impl HelperSignature for SmpProcessorId {
+    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+        Ok(RegType::Scalar(Range::exact(0)))
     }
 }
 
@@ -430,6 +443,7 @@ impl HelperSignatureRegistry {
         static PRANDOM: PrandomU32 = PrandomU32;
         static KTIME: KtimeNs = KtimeNs;
         static PRINTK: TracePrintk = TracePrintk;
+        static SMP: SmpProcessorId = SmpProcessorId;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -439,9 +453,10 @@ impl HelperSignatureRegistry {
             2 => Some(&UPDATE),
             3 => Some(&DELETE),
             12 => Some(&TAILCALL),
-            43 => Some(&PRANDOM),
+            7 => Some(&PRANDOM),
             5 => Some(&KTIME),
             6 => Some(&PRINTK),
+            8 => Some(&SMP),
             _ => None,
         }
     }
@@ -2556,6 +2571,19 @@ mod tests {
             super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
             VerifyError::BadMapFd { .. }
         ));
+    }
+
+    /// Registered helper ids match the kernel uapi table
+    /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
+    /// is 8. The stale 43 stays dead so a typo'd id cannot silently
+    /// revive the old numbering.
+    #[test]
+    fn helper_ids_match_kernel() {
+        let registry = super::HelperSignatureRegistry::built_in();
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 12] {
+            assert!(registry.get(func).is_some(), "helper {func} unregistered");
+        }
+        assert!(registry.get(43).is_none(), "stale prandom id still registered");
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by

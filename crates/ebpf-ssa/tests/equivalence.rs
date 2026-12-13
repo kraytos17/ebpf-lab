@@ -125,6 +125,7 @@ fn plain_fixtures_agree() {
         "helper_prandom.bin",
         "helper_ktime.bin",
         "helper_printk.bin",
+        "helper_smp.bin",
         "uninit_read.bin",
         "misaligned.bin",
         "join_uninit.bin",

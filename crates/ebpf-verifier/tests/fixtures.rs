@@ -114,6 +114,11 @@ fn accepts_helper_printk() {
 }
 
 #[test]
+fn accepts_helper_smp() {
+    verify_fixture("helper_smp.bin").expect("helper_smp.bin should verify");
+}
+
+#[test]
 fn rejects_map_call_with_uninit_fd() {
     // r1 never written: the fd cannot resolve.
     let bytes = [

@@ -1,8 +1,9 @@
 ---
 source: crates/ebpf-disasm/tests/golden.rs
+assertion_line: 75
 expression: "disasm_fixture(\"helper_prandom.bin\")"
 ---
-0   call 43
+0   call 7
 1   *(dw *)(r10 + -8) = r0
 2   r0 = *(dw *)(r10 + -8)
 3   exit

@@ -186,9 +186,10 @@ impl HelperRegistry {
     /// (`bpf_map_lookup_elem` = 1, `bpf_map_update_elem` = 2,
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
-    /// `bpf_get_prandom_u32` = 43). Time and randomness are
-    /// deterministic (a per-`Vm` tick and a fixed-seed xorshift), so
-    /// runs are reproducible and agree across optimization.
+    /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8).
+    /// Time and randomness are deterministic (a per-`Vm` tick and a
+    /// fixed-seed xorshift), so runs are reproducible and agree across
+    /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -197,8 +198,9 @@ impl HelperRegistry {
         r.insert(3, helper_map_delete);
         r.insert(5, helper_ktime_get_ns);
         r.insert(6, helper_trace_printk);
+        r.insert(7, helper_get_prandom_u32);
+        r.insert(8, helper_get_smp_processor_id);
         r.insert(12, helper_tail_call);
-        r.insert(43, helper_get_prandom_u32);
         r
     }
 
@@ -373,7 +375,15 @@ fn helper_trace_printk(vm: &mut Vm) -> StepResult {
     StepResult::Continue
 }
 
-/// `bpf_get_prandom_u32` (func 43): fixed-seed xorshift64* masked to
+/// `bpf_get_smp_processor_id` (func 8): single-CPU lab — always 0,
+/// matching the verifier's exact-0 range.
+fn helper_get_smp_processor_id(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = 0;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_get_prandom_u32` (func 7): fixed-seed xorshift64* masked to
 /// `[0, i32::MAX]`, matching the verifier's range. Deterministic across
 /// VMs, so runs are reproducible and agree across optimization.
 fn helper_get_prandom_u32(vm: &mut Vm) -> StepResult {
@@ -1396,9 +1406,9 @@ mod tests {
 
     #[test]
     fn prandom_is_deterministic_and_ranged() {
-        // `call 43; exit` twice on fresh machines: identical exits, and
+        // `call 7; exit` twice on fresh machines: identical exits, and
         // the value lands in the verifier's `[0, i32::MAX]`.
-        let prog = [w(0x85, 0, 0, 0, 43), w(0x95, 0, 0, 0, 0)];
+        let prog = [w(0x85, 0, 0, 0, 7), w(0x95, 0, 0, 0, 0)];
         let first = run_builtins(&prog);
         let second = run_builtins(&prog);
         assert_eq!(first, second);

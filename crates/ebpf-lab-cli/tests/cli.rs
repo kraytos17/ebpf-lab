@@ -167,6 +167,8 @@ fn run_executes_builtin_helpers() {
     let out = run_ok(&["run", &fixture("helper_ktime.bin").to_string_lossy()]);
     assert!(out.contains("exit: 0"), "out: {out}");
     assert!(!out.contains("unknown helper"), "out: {out}");
+    let out = run_ok(&["run", &fixture("helper_smp.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 0"), "out: {out}");
 }
 
 #[test]

@@ -1,11 +1,12 @@
 ---
 source: crates/ebpf-verifier/tests/trace_snapshot.rs
+assertion_line: 87
 expression: "trace_json(\"helper_prandom.bin\")"
 ---
 [
   {
     "pc": 0,
-    "insns": "0   call 43",
+    "insns": "0   call 7",
     "regs": [
       {
         "r": 0,
@@ -78,7 +79,7 @@ expression: "trace_json(\"helper_prandom.bin\")"
       }
     ],
     "stack_init": [],
-    "action": "call 43"
+    "action": "call 7"
   },
   {
     "pc": 1,

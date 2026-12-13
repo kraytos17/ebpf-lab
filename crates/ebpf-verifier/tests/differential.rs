@@ -32,6 +32,7 @@ const ACCEPT_FIXTURES: &[&str] = &[
     "helper_prandom",
     "helper_ktime",
     "helper_printk",
+    "helper_smp",
     "endian",
 ];
 
