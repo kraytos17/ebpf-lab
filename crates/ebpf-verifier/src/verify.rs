@@ -173,14 +173,18 @@ impl VerifyConfig {
 /// Takes the current register state and returns the abstract effect
 /// on `r0` (the return value). Side effects on memory are modeled by
 /// the verifier forgetting stack slot values when
-/// [`HelperSignature::may_write_memory`] returns true.
+/// [`HelperSignature::may_write_memory`] returns true. Effects that
+/// evolve other state (currently only `xdp_adjust_head`'s packet length
+/// and packet-pointer invalidation) mutate `state` directly; every
+/// other effect only reads it.
 pub trait HelperSignature: Send + Sync {
-    /// Compute the abstract return value for `r0`.
+    /// Compute the abstract return value for `r0`, evolving `state`
+    /// for helpers with broader effects.
     ///
     /// # Errors
     ///
     /// Returns [`VerifyError`] if the helper's preconditions are violated.
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError>;
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError>;
 
     /// Whether this helper may write to BPF memory.
     /// If true, the verifier conservatively forgets stack slot values.
@@ -200,7 +204,7 @@ pub trait HelperSignature: Send + Sync {
 pub struct PrandomU32;
 
 impl HelperSignature for PrandomU32 {
-    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::Interval { lo: 0, hi: i64::from(i32::MAX) }))
     }
 }
@@ -211,7 +215,7 @@ impl HelperSignature for PrandomU32 {
 pub struct SmpProcessorId;
 
 impl HelperSignature for SmpProcessorId {
-    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::exact(0)))
     }
 }
@@ -225,7 +229,7 @@ impl HelperSignature for SmpProcessorId {
 pub struct Redirect;
 
 impl HelperSignature for Redirect {
-    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::exact(4)))
     }
 }
@@ -240,7 +244,7 @@ impl HelperSignature for Redirect {
 pub struct CsumDiff;
 
 impl HelperSignature for CsumDiff {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         for (ptr, size) in [(Reg(1), Reg(2)), (Reg(3), Reg(4))] {
             // Null buffer with zero size is skipped by the kernel; each
             // side skips independently. An exact-0 pointer with nonzero
@@ -459,7 +463,7 @@ fn check_csum_replace_offset(
 pub struct L3CsumReplace;
 
 impl HelperSignature for L3CsumReplace {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         check_csum_replace_offset(state, Reg(2), pc)?;
         ensure_init(state, Reg(3), pc)?;
         ensure_init(state, Reg(4), pc)?;
@@ -480,7 +484,7 @@ impl HelperSignature for L3CsumReplace {
 pub struct L4CsumReplace;
 
 impl HelperSignature for L4CsumReplace {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         check_csum_replace_offset(state, Reg(2), pc)?;
         ensure_init(state, Reg(3), pc)?;
         ensure_init(state, Reg(4), pc)?;
@@ -495,12 +499,76 @@ impl HelperSignature for L4CsumReplace {
     }
 }
 
+/// Checksum-style offset proof for `bpf_xdp_adjust_head` (split out for
+/// line length and sharing with `check_csum_replace_offset`'s shape):
+/// the delta must be an exact scalar; the adjusted length must stay in
+/// `[0, packet_len + 256]`.
+fn check_adjust_head_offset(
+    state: &VerifierState,
+    offset_reg: Reg,
+    pc: usize,
+) -> Result<i64, VerifyError> {
+    let delta = match &state.regs[offset_reg.index()] {
+        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => *lo,
+        // A range or `Top` cannot name the exact length the model
+        // needs: fail-closed with the size variant, not the type one.
+        RegType::Scalar(_) => return Err(VerifyError::InvalidXdpAdjust { pc }),
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: offset_reg.0 }),
+        _ => {
+            return Err(VerifyError::TypeMismatch {
+                pc,
+                register: offset_reg.0,
+                expected: "scalar offset",
+                found: "pointer",
+            });
+        }
+    };
+    let Some(len) = state.packet_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+    let len_i64 = i64::try_from(len).map_err(|_| VerifyError::InvalidXdpAdjust { pc })?;
+    let new_len = len_i64.checked_sub(delta).ok_or(VerifyError::InvalidXdpAdjust { pc })?;
+    // Growth is capped at the kernel headroom (256); shrink cannot
+    // underflow. `Top`/range deltas cannot name an exact length, so
+    // they reject above rather than degrading.
+    if delta < -256 || new_len < 0 {
+        return Err(VerifyError::InvalidXdpAdjust { pc });
+    }
+    Ok(new_len)
+}
+
+/// `bpf_xdp_adjust_head` (func 44): `r2` is the signed byte delta
+/// (negative grows the front with zeros, positive shrinks it). `r1` is
+/// ignored (the machine never reads the context; redirect precedent —
+/// even `NotInit` passes). On success the packet length becomes
+/// `len - delta` and every `PacketPtr` register degrades to `Top`
+/// (kernel invalidation: absolute offsets shift, so prior derivations
+/// are stale). `DataPtr`/`MutDataPtr`/`XdpMdPtr` stay valid (staged
+/// data and the context are unchanged). Effect is exact `r0 = 0`; no
+/// `may_write_memory` override (packet-only write: stack stays valid,
+/// packet loads are already `Top`).
+#[derive(Debug, Clone, Copy)]
+pub struct XdpAdjustHead;
+
+impl HelperSignature for XdpAdjustHead {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        let new_len = check_adjust_head_offset(state, Reg(2), pc)?;
+        state.packet_len = usize::try_from(new_len).ok();
+        for reg in &mut state.regs {
+            if matches!(reg, RegType::PacketPtr { .. }) {
+                *reg = RegType::Scalar(Range::Top);
+            }
+        }
+        Ok(RegType::Scalar(Range::exact(0)))
+    }
+}
+
 /// `bpf_ktime_get_ns` (func 5): monotonic nanoseconds, unbounded above.
 #[derive(Debug, Clone, Copy)]
 pub struct KtimeNs;
 
 impl HelperSignature for KtimeNs {
-    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::Interval { lo: 0, hi: i64::MAX }))
     }
 }
@@ -510,7 +578,7 @@ impl HelperSignature for KtimeNs {
 pub struct TracePrintk;
 
 impl HelperSignature for TracePrintk {
-    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
         Ok(RegType::Scalar(Range::Top))
     }
 }
@@ -606,7 +674,7 @@ fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Resul
 pub struct MapLookup;
 
 impl HelperSignature for MapLookup {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         let Some(fd) = map_fd(state, pc)? else {
             return Ok(RegType::Scalar(Range::Top));
         };
@@ -628,7 +696,7 @@ impl HelperSignature for MapLookup {
 pub struct MapUpdate;
 
 impl HelperSignature for MapUpdate {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         let Some(fd) = map_fd(state, pc)? else {
             return Ok(RegType::Scalar(Range::Top));
         };
@@ -649,7 +717,7 @@ impl HelperSignature for MapUpdate {
 pub struct MapDelete;
 
 impl HelperSignature for MapDelete {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         let Some(fd) = map_fd(state, pc)? else {
             return Ok(RegType::Scalar(Range::Top));
         };
@@ -677,7 +745,7 @@ impl HelperSignature for MapDelete {
 pub struct TailCall;
 
 impl HelperSignature for TailCall {
-    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
         if !matches!(state.regs[Reg(1).index()], RegType::XdpMdPtr) {
             ensure_init(state, Reg(1), pc)?;
             return Err(VerifyError::InvalidTailCall { pc });
@@ -711,7 +779,7 @@ pub struct HelperSignatureRegistry;
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
     /// tail call, prandom, ktime, printk, smp id, redirect, csum diff,
-    /// csum replace).
+    /// csum replace, xdp adjust head).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -728,6 +796,7 @@ impl HelperSignatureRegistry {
         static CSUMDIFF: CsumDiff = CsumDiff;
         static L3REPLACE: L3CsumReplace = L3CsumReplace;
         static L4REPLACE: L4CsumReplace = L4CsumReplace;
+        static ADJUSTHEAD: XdpAdjustHead = XdpAdjustHead;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -745,6 +814,7 @@ impl HelperSignatureRegistry {
             28 => Some(&CSUMDIFF),
             10 => Some(&L3REPLACE),
             11 => Some(&L4REPLACE),
+            44 => Some(&ADJUSTHEAD),
             _ => None,
         }
     }
@@ -2863,13 +2933,13 @@ mod tests {
 
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
-    /// is 8, redirect is 23, csum diff is 28, csum replace is 10/11.
-    /// The stale 43 stays dead so a typo'd id cannot silently revive
-    /// the old numbering.
+    /// is 8, redirect is 23, csum diff is 28, csum replace is 10/11,
+    /// xdp adjust head is 44. The stale 43 stays dead so a typo'd id
+    /// cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
@@ -3048,6 +3118,69 @@ mod tests {
         assert!(matches!(
             super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
+        ));
+    }
+
+    /// Adjust-head transfer: exact in-bounds delta updates the staged
+    /// length and clobbers prior packet pointers to `Top`; `r0` is
+    /// exact 0. Everything else rejects with its own variant.
+    #[test]
+    fn adjust_head_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 44 };
+        // Grow by 4 on a 54-byte packet: length 58, `r0` exact 0.
+        let mut state = VerifierState::initial_xdp(Some(54), Vec::new());
+        state.regs[2] = RegType::Scalar(Range::exact(-4));
+        state.regs[3] = RegType::PacketPtr { offset: Range::exact(10) };
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.packet_len, Some(58));
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
+        // The pre-existing packet pointer is stale (absolute offsets
+        // shifted) and degrades to `Top`, so a load through it rejects
+        // on the stack path (a `Top` scalar is no region pointer).
+        assert_eq!(state.regs[3], RegType::Scalar(Range::Top));
+        let load = Insn::Load {
+            size: ebpf_isa::MemSize::H,
+            dst: ebpf_isa::Reg(0),
+            base: ebpf_isa::Reg(3),
+            offset: 0,
+        };
+        assert!(matches!(
+            super::check_and_transfer(1, &load, &mut state, helpers).unwrap_err(),
+            VerifyError::TypeMismatch { .. }
+        ));
+        // Shrink to exactly empty verifies (length 0).
+        let mut empty = VerifierState::initial_xdp(Some(54), Vec::new());
+        empty.regs[2] = RegType::Scalar(Range::exact(54));
+        super::check_and_transfer(0, &call, &mut empty, helpers).unwrap();
+        assert_eq!(empty.packet_len, Some(0));
+        // Non-exact, over-shrink, and over-growth deltas reject.
+        for delta in [i64::MIN, -257, 55, 100] {
+            let mut bad = VerifierState::initial_xdp(Some(54), Vec::new());
+            bad.regs[2] = RegType::Scalar(Range::Interval { lo: delta, hi: delta });
+            assert!(
+                matches!(
+                    super::check_and_transfer(0, &call, &mut bad, helpers).unwrap_err(),
+                    VerifyError::InvalidXdpAdjust { .. }
+                ),
+                "delta {delta} should reject"
+            );
+        }
+        // A ranged delta cannot name an exact length: rejects.
+        let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
+        fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -4, hi: 4 });
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
+            VerifyError::InvalidXdpAdjust { .. }
+        ));
+        // No packet context rejects before the delta is even read.
+        let mut bare = VerifierState::initial();
+        bare.regs[2] = RegType::Scalar(Range::exact(-4));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
+            VerifyError::NoPacketContext { .. }
         ));
     }
 

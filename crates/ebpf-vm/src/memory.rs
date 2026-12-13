@@ -41,6 +41,13 @@ pub const STACK_BASE: i64 = 0x1_0000;
 /// Well clear of the stack so region classification never overlaps.
 pub const PACKET_BASE: i64 = 0x2_0000;
 
+/// Maximum bytes `bpf_xdp_adjust_head` may grow the front at once.
+///
+/// Kernel `XDP_PACKET_HEADROOM` parity: the verifier enforces the same
+/// bound statically, so accepted programs never approach it; the VM
+/// re-checks so unverified runs cannot allocate unboundedly either.
+pub const MAX_ADJUST_GROWTH: usize = 256;
+
 /// Virtual address of the map-value scratch area.
 ///
 /// `bpf_map_lookup_elem` copies the hit value here and returns this address.
@@ -493,6 +500,15 @@ impl MemoryView {
     pub fn set_packet(&mut self, packet: PacketBuffer) {
         let len = packet.len();
         self.packet = Some(packet);
+        self.refresh_xdp_md(len);
+    }
+
+    /// Re-stage `data`/`data_end` after the packet length changes.
+    ///
+    /// `data` stays `PACKET_BASE`; `data_end = PACKET_BASE + len` (both
+    /// u32 LE). Shared by [`set_packet`](Self::set_packet) and
+    /// [`packet_resize`](Self::packet_resize).
+    fn refresh_xdp_md(&mut self, len: usize) {
         let data = PACKET_BASE;
         let end = PACKET_BASE.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
         // `PACKET_BASE` plus real-packet lengths always fit `u32`
@@ -501,6 +517,33 @@ impl MemoryView {
 
         self.xdp_md[..4].copy_from_slice(&data.to_le_bytes());
         self.xdp_md[4..].copy_from_slice(&end.to_le_bytes());
+    }
+
+    /// Resize the staged packet in place for `bpf_xdp_adjust_head`:
+    /// positive `delta` drains front bytes, negative prepends that many
+    /// zero bytes. Rejects negative results and growth past
+    /// `len + MAX_ADJUST_GROWTH` with the packet `OutOfBounds` shape.
+    pub(crate) fn packet_resize(&mut self, delta: i32) -> Result<(), MemError> {
+        let packet = self.packet.as_mut().ok_or(MemError::NoPacket)?;
+        let len = packet.len();
+        let new_len = i64::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_sub(i64::from(delta)))
+            .filter(|&l| l >= 0)
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l <= len.saturating_add(MAX_ADJUST_GROWTH));
+        let Some(new_len) = new_len else {
+            return Err(MemError::OutOfBounds { addr: PACKET_BASE, size: 2 });
+        };
+        // Counts derive from the validated lengths, never from the raw
+        // delta — no truncation or sign casts.
+        if new_len < len {
+            packet.bytes.drain(..len - new_len);
+        } else if new_len > len {
+            packet.bytes.splice(..0, core::iter::repeat_n(0, new_len - len));
+        }
+        self.refresh_xdp_md(new_len);
+        Ok(())
     }
 
     /// Drop the loaded packet and zero the `xdp_md` context.

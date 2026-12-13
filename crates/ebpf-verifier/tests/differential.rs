@@ -315,6 +315,8 @@ fn arb_calls() -> impl Strategy<Value = Raw> {
         1 => arb_call(10),
         // Csum replace: rejection paths (no packet context here).
         1 => arb_call(11),
+        // Adjust head: rejection paths (no packet context here).
+        1 => arb_call(44),
     ]
 }
 

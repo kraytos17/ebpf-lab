@@ -295,6 +295,14 @@ pub enum VerifyError {
         /// PC of the call instruction.
         pc: usize,
     },
+    /// Malformed `xdp_adjust_head` delta: not exact, or outside
+    /// `[-256, packet_len]`. Anything else cannot execute, so it rejects
+    /// fail-closed.
+    #[error("invalid xdp_adjust_head delta at pc {pc}")]
+    InvalidXdpAdjust {
+        /// PC of the call instruction.
+        pc: usize,
+    },
 
     /// Illegal/unrecognized instruction.
     #[error("illegal instruction at pc {pc}")]
