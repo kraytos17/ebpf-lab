@@ -648,6 +648,34 @@ impl Vm {
                     Err(e) => StepResult::Error(VmError::Memory(e)),
                 }
             }
+            ExecInsn::FetchAdd { size, base, offset, src } => {
+                let addr = self.regs[base].wrapping_add(i64::from(offset));
+                // Same RMW as `AtomicAdd`, plus the old value lands in
+                // `src` (narrowed like the sum: `W` zero-extends). The
+                // frame pointer keeps its value, mirroring ALU writes.
+                let outcome = (|| {
+                    let old = self.memory.load(addr, size)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let (sum, fetched) = if size == MemSize::Dw {
+                        (old.wrapping_add(self.regs[src]), old)
+                    } else {
+                        let (old32, add32) = (old as u32, self.regs[src] as u32);
+                        (i64::from(old32.wrapping_add(add32)), i64::from(old32))
+                    };
+                    self.memory.store(addr, size, sum)?;
+                    if !src.is_frame_ptr() {
+                        self.regs[src] = fetched;
+                    }
+                    Ok(())
+                })();
+                match outcome {
+                    Ok(()) => {
+                        self.pc += 1;
+                        StepResult::Continue
+                    }
+                    Err(e) => StepResult::Error(VmError::Memory(e)),
+                }
+            }
             ExecInsn::JumpReg { width, op, dst, src, target } => {
                 if op == JumpOp::Always {
                     self.pc = target as usize;
@@ -927,6 +955,48 @@ mod tests {
             run_asm(&uninit),
             Err(VmError::Memory(MemError::UninitializedRead { .. }))
         ));
+    }
+
+    #[test]
+    fn fetch_add_returns_old_and_wraps() {
+        // `stw [r10-8], -1; xaddw [r10-8], r1(1)` leaves `0` in memory
+        // and the old `-1` (zero-extended) in `r1`; exit with `r1`.
+        let prog = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 1, 0, 0, 1),
+            w(0xc3, 10, 1, -8, 1),
+            w(0xbf, 0, 1, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn fetch_add_dword() {
+        // `stdw [r10-16], 100; xadddw [r10-16], r1(23)` leaves `123` in
+        // memory and `100` in `r1`; exit with the sum of both.
+        let prog = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 1, 0, 0, 23),
+            w(0xdb, 10, 1, -16, 1),
+            w(0x79, 0, 10, -16, 0),
+            w(0x0f, 0, 1, 0, 0), // r0 += r1: 123 + 100
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(223));
+    }
+
+    #[test]
+    fn fetch_add_keeps_frame_pointer() {
+        // `r10` as addend still updates memory; the frame pointer keeps
+        // its value and the exit reads back the sum.
+        let prog = [
+            w(0x62, 10, 0, -8, 7),
+            w(0xc3, 10, 10, -8, 1),
+            w(0x61, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(7 + STACK_BASE));
     }
 
     #[test]

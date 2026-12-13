@@ -165,6 +165,42 @@ fn map_fixtures_agree() {
     assert_eq!(Vm::new_with_maps(insns, test_maps()).unwrap().run(STEPS), Ok(0x1234));
 }
 
+/// Fetch-returning atomic add through the optimizer: the clobbered
+/// register version must survive DCE (uses see the new version) and
+/// lower back to the same RMW, bit for bit.
+#[test]
+fn fetch_add_agrees() {
+    use ebpf_isa::Operand;
+    use ebpf_isa::insn::{Insn, MemSize, Reg};
+    // `stw [r10-8], 10; r2 = 5; r2 = fetch-add [r10-8], r2; r0 = r2; exit`
+    // → memory holds 15, `r0` holds the old 10.
+    let insns = vec![
+        Insn::Store { size: MemSize::W, base: Reg(10), offset: -8, src: Operand::Imm(10) },
+        Insn::Alu {
+            width: ebpf_isa::Width::B64,
+            op: ebpf_isa::AluOp::Mov,
+            dst: Reg(2),
+            src: Operand::Imm(5),
+        },
+        Insn::FetchAdd { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(2) },
+        Insn::Alu {
+            width: ebpf_isa::Width::B64,
+            op: ebpf_isa::AluOp::Mov,
+            dst: Reg(0),
+            src: Operand::Reg(Reg(2)),
+        },
+        Insn::Exit,
+    ];
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    let expected = Vm::new(insns.clone()).run(STEPS);
+    assert_eq!(expected, Ok(10));
+    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[]).unwrap();
+    ebpf_ssa::optimize(&mut prog);
+    let (lowered, _) = ebpf_ssa::lower(&prog).expect("fetch program lowers");
+    let actual = Vm::new(lowered).run(STEPS);
+    assert!(same_outcome(&actual, &expected), "{actual:?} != {expected:?}");
+}
+
 /// Hand-built two-function program: main calls the leaf twice, the leaf
 /// spills its argument through the frame and returns it incremented.
 /// The first oracle case exercising the VM call-frame path through the

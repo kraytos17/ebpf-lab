@@ -134,6 +134,28 @@ const fn regs_byte(dst: Reg, src: Reg) -> u8 {
     (src.0 << 4) | dst.0
 }
 
+/// Encode one `STX` atomic (`AtomicAdd`/`FetchAdd`, split out of
+/// `encode_one` for line length): the opcode encodes the width, the
+/// immediate the plain/fetch flag.
+fn encode_atomic(
+    size: MemSize,
+    base: Reg,
+    offset: i16,
+    src: Reg,
+    imm: i32,
+    pc: usize,
+    out: &mut Vec<RawInsn>,
+) -> Result<(), EncodeError> {
+    // Mirror `decode_one`: `W` is `0xC3`, `Dw` is `0xDB`.
+    let opcode = match size {
+        MemSize::W => 0xC3,
+        MemSize::Dw => 0xDB,
+        MemSize::H | MemSize::B => return Err(EncodeError::InvalidAtomicWidth { pc }),
+    };
+    out.push(RawInsn { opcode, regs: regs_byte(base, src), offset, imm });
+    Ok(())
+}
+
 /// Serialize one instruction (one or two raw slots) into `out`.
 fn encode_one(insn: &Insn, pc: usize, out: &mut Vec<RawInsn>) -> Result<(), EncodeError> {
     match *insn {
@@ -183,14 +205,12 @@ fn encode_one(insn: &Insn, pc: usize, out: &mut Vec<RawInsn>) -> Result<(), Enco
             out.push(RawInsn { opcode: 0x60 | (size_bits(size) << 3) | class, regs, offset, imm });
         }
         Insn::AtomicAdd { size, base, offset, src } => {
-            // Mirror `decode_one`: `W` is `0xC3`, `Dw` is `0xDB`;
-            // the operation immediate is always plain-add zero.
-            let opcode = match size {
-                MemSize::W => 0xC3,
-                MemSize::Dw => 0xDB,
-                MemSize::H | MemSize::B => return Err(EncodeError::InvalidAtomicWidth { pc }),
-            };
-            out.push(RawInsn { opcode, regs: regs_byte(base, src), offset, imm: 0 });
+            // The operation immediate is always plain-add zero.
+            encode_atomic(size, base, offset, src, 0, pc, out)?;
+        }
+        Insn::FetchAdd { size, base, offset, src } => {
+            // Same opcodes, but the fetch flag sets the immediate to one.
+            encode_atomic(size, base, offset, src, 1, pc, out)?;
         }
         Insn::LoadImm64 { dst, imm } => {
             // Mirror `decode_one`: low half here, high half next slot.
@@ -462,6 +482,9 @@ mod tests {
             }),
             (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
                 |(size, base, src, off)| { Insn::AtomicAdd { size, base, offset: off, src } }
+            ),
+            (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
+                |(size, base, src, off)| { Insn::FetchAdd { size, base, offset: off, src } }
             ),
             (arb_width(), arb_jump_op(), arb_reg(), any::<i16>()).prop_map(
                 |(width, op, dst, off)| {

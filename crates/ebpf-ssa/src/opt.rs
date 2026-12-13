@@ -297,7 +297,7 @@ fn rewrite_uses(insn: &mut SsaInsn, from: SsaValue, to: SsaValue) -> bool {
             changed |= operand(src, from, to);
             changed
         }
-        SsaInsn::AtomicAdd { base, src, .. } => {
+        SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
             let mut changed = *base == from;
             if changed {
                 *base = to;
@@ -377,6 +377,7 @@ fn dead_code_eliminate(prog: &mut SsaProgram) -> bool {
                 SsaInsn::Load { .. }
                     | SsaInsn::Store { .. }
                     | SsaInsn::AtomicAdd { .. }
+                    | SsaInsn::FetchAdd { .. }
                     | SsaInsn::Call { .. }
                     | SsaInsn::SubCall { .. }
                     | SsaInsn::Br { .. }
@@ -501,7 +502,7 @@ fn for_each_use(insn: &SsaInsn, mut f: impl FnMut(SsaValue)) {
             value(base);
             operand(*src);
         }
-        SsaInsn::AtomicAdd { base, src, .. } => {
+        SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
             value(base);
             value(src);
         }

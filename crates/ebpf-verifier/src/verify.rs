@@ -1280,6 +1280,24 @@ fn check_atomic_add(
     Ok(())
 }
 
+/// Transfer for `Insn::FetchAdd`: the `check_atomic_add` region
+/// discipline, then the addend register is clobbered with the unknown
+/// old value (the VM overwrites it; the frame pointer keeps its type).
+fn check_fetch_add(
+    state: &mut VerifierState,
+    size: MemSize,
+    base: Reg,
+    offset: i16,
+    src: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    check_atomic_add(state, size, base, offset, src, pc)?;
+    if !src.is_frame_ptr() {
+        state.regs[src.index()] = RegType::Scalar(Range::Top);
+    }
+    Ok(())
+}
+
 fn check_and_transfer(
     pc: usize,
     insn: &Insn,
@@ -1370,6 +1388,9 @@ fn check_and_transfer(
         }
         Insn::AtomicAdd { size, base, offset, src } => {
             check_atomic_add(state, *size, *base, *offset, *src, pc)?;
+        }
+        Insn::FetchAdd { size, base, offset, src } => {
+            check_fetch_add(state, *size, *base, *offset, *src, pc)?;
         }
         Insn::Jump { op: JumpOp::Always, .. } => {
             // Unconditional: the decoder fills dummy operands that the
@@ -1866,6 +1887,9 @@ fn describe_action(insn: &Insn) -> String {
         }
         Insn::AtomicAdd { size, base, offset, src } => {
             format!("lock *({} *)({base} + {offset}) += {src}", size.mnemonic())
+        }
+        Insn::FetchAdd { size, base, offset, src } => {
+            format!("{src} = lock *({} *)({base} + {offset}) += {src}", size.mnemonic())
         }
         Insn::Jump { op, dst, src, offset, .. } => {
             format!("{} {dst}, {src}, +{offset}", op.mnemonic())
@@ -2370,6 +2394,57 @@ mod tests {
             super::check_and_transfer(0, &stack_add, &mut stack, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
         ));
+    }
+
+    /// Fetch-add transfer: the region discipline is the atomic one, and
+    /// the addend register is clobbered with the unknown old value.
+    #[test]
+    fn fetch_add_transfer() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Reg};
+
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 4 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let desc = ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: Some(layout),
+        };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        // In-member fetch verifies and clobbers the addend to `Top`.
+        let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
+        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let fetch = Insn::FetchAdd { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
+        super::check_and_transfer(0, &fetch, &mut mapped, helpers).unwrap();
+        assert_eq!(mapped.regs[2], RegType::Scalar(Range::Top));
+        // Cross-member fetch rejects with the member variant.
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let cross = Insn::FetchAdd { size: MemSize::W, base: Reg(1), offset: 2, src: Reg(2) };
+        assert_eq!(
+            super::check_and_transfer(0, &cross, &mut mapped, helpers).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
+        // Uninitialized old value rejects before the clobber.
+        let mut stack = VerifierState::initial();
+        stack.regs[1] = RegType::Scalar(Range::exact(1));
+        let stack_fetch =
+            Insn::FetchAdd { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
+        assert!(matches!(
+            super::check_and_transfer(0, &stack_fetch, &mut stack, helpers).unwrap_err(),
+            VerifyError::UninitStackRead { .. }
+        ));
+        assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by

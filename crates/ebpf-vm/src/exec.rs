@@ -92,6 +92,19 @@ pub enum ExecInsn {
         /// Addend register.
         src: Reg,
     },
+    /// Fetch-returning atomic add: like `AtomicAdd`, but `src` is
+    /// clobbered with the old memory value (writes to `r10` ignored,
+    /// mirroring the frame-pointer rule).
+    FetchAdd {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Addend on entry, old value on exit.
+        src: Reg,
+    },
     /// Wide 64-bit immediate load.
     LoadImm64 {
         /// Destination register.
@@ -208,6 +221,9 @@ fn lower_one(i: usize, insn: &Insn, slots: &[u32], rev: &[usize]) -> ExecInsn {
         },
         Insn::AtomicAdd { size, base, offset, src } => {
             ExecInsn::AtomicAdd { size, base, offset, src }
+        }
+        Insn::FetchAdd { size, base, offset, src } => {
+            ExecInsn::FetchAdd { size, base, offset, src }
         }
         Insn::LoadImm64 { dst, imm } => ExecInsn::LoadImm64 { dst, imm },
         Insn::Jump { width, op, dst, src, offset } => {

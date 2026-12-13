@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The forty-seven programs
+## The fifty programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -63,6 +63,7 @@ the raw decoder).
 | `writable_data.o` | 6 slots (5insns) | Clang `-O2` counter probe: `counter += 1` via one `R_BPF_64_64` reloc for `.data` (variable symbol) | 42 | Mutable-global roundtrip through writable staging; generated with clang 23.1.5 from `wdata.c` below |
 | `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
 | `btf_typed_map.o` | 2 × 9 slots (2 × 8insns) | Clang `-O2 -g` XDP prog with two entries sharing one `my_map` hash map (8 B value: two `__u32` struct members); one `R_BPF_64_64` reloc per entry at slot 2 | 0 (empty-map miss → early exit) | BTF member bounds: the in-member entry (`offsets 0, 4`) verifies, the cross-member twin (`offset 2`) rejects with `MapMemberOutOfBounds` before alignment; size mismatch with `maps_named.json` `value_size` is a fatal config error. Generated with clang 23.1.5 from `btf_typed_map.c` below; fuzz corpus excludes it (`*.bin` only) |
+| `fetch_add.o` | 2 × 7 slots (2 × 6insns) | Clang `-O2` XDP prog with two entries, each double-fetching a zeroed `.bss` counter (`wcounter`/`dcounter`) via `R_BPF_64_64` relocs; W entry exits 5, DW entry exits 7 | 5 and 7 | Fetch-returning atomics: the old value returns into the addend register (second fetch reuses updated memory plus the first result). Generated with clang 23.1.7 from `fetch_add.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -229,6 +230,27 @@ int xdp_prog(void *ctx) {
 }
 ```
 
+`fetch_add.c` → `fetch_add.o` (`-O2`; both counters live in `.bss`,
+zeroed at load; each entry fetches twice so the old-value return and
+the memory update are both load-bearing):
+
+```c
+int wcounter;
+long dcounter;
+__attribute__((section("xdp/w"), used)) int
+xdp_w(void *ctx) {
+    (void)ctx;
+    int seen = __sync_fetch_and_add(&wcounter, 5);
+    return __sync_fetch_and_add(&wcounter, 10) + seen;
+}
+__attribute__((section("xdp/dw"), used)) long
+xdp_dw(void *ctx) {
+    (void)ctx;
+    long seen = __sync_fetch_and_add(&dcounter, 7);
+    return __sync_fetch_and_add(&dcounter, 100) + seen;
+}
+```
+
 `btf_typed_map.c` → `btf_typed_map.o` (`-O2 -g`; `-g` keeps `.BTF` so
 the loader can stage the `my_val` struct layout; `lossy_*` casts keep
 clang from folding the map-fd `ld_imm_dw` reloc slot away):
@@ -296,7 +318,7 @@ stack:     mov r1, 42 / *(dw *)(r10 + -8) = r1 / r0 = *(dw *)(r10 + -8) / exit
 - `ebpf-verifier` differential tests: accepted map fixtures run `MemError`-free with pinned exit codes; rejected map-value fixtures fault in the VM with the matching `MemError` variant; XDP fixtures verify + run clean under a shared concrete length, rejections agree with VM faults; linked data loads verify + run clean under a shared staged length, past-the-bytes twins agree on the fault
 - `ebpf-ssa` equivalence oracle: all `.bin` fixtures (incl. verifier-rejected ones — passes preserve faults) run identically before/after `optimize`; `opt_*` pins sizes (6→2, 5→2) and branch preservation (`.o` fixtures take the CLI `optimize` path instead — see the e2e pins)
 - `ebpf-lab-cli` e2e: `optimize` subcommand (size lines, run-both-compare, idempotence, error paths)
-- Fuzz seeds: all thirty-six `.bin` programs, via `fuzz/build.rs`
+- Fuzz seeds: all thirty-seven `.bin` programs, via `fuzz/build.rs`
 - `maps_example.json`: `--maps` demo (fd 1 hash + fd 2 array with initial values)
 - `maps_named.json`: `--maps` link demo (fd 1 hash named `my_map`, empty) for `reloc_map_lookup.o`
 

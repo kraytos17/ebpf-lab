@@ -556,6 +556,32 @@ impl<'a> Builder<'a> {
                     let src = self.read(block, src);
                     self.bodies[block.index()].push(SsaInsn::AtomicAdd { size, base, offset, src });
                 }
+                Insn::FetchAdd { size, base, offset, src } => {
+                    // Like `Load`: the fault is observable even when the
+                    // old value is dropped (`r10` keeps its type, so no
+                    // version is defined for it).
+                    if src.is_frame_ptr() {
+                        let base = self.read(block, base);
+                        let src = self.read(block, src);
+                        self.bodies[block.index()].push(SsaInsn::FetchAdd {
+                            size,
+                            base,
+                            offset,
+                            src,
+                            dst: None,
+                        });
+                        continue;
+                    }
+                    let base = self.read(block, base);
+                    let addend = self.read(block, src);
+                    self.define(block, src, |v| SsaInsn::FetchAdd {
+                        size,
+                        base,
+                        offset,
+                        src: addend,
+                        dst: Some(v),
+                    });
+                }
                 Insn::Jump { width, op, dst, src, .. } => {
                     // Targets come from CFG edges (lowering recomputes
                     // offsets); the `unreachable!` arms mirror cfg's own
@@ -739,7 +765,7 @@ mod tests {
                     used.push(*base);
                     used.extend(operand_value(*src));
                 }
-                SsaInsn::AtomicAdd { base, src, .. } => {
+                SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
                     used.push(*base);
                     used.push(*src);
                 }

@@ -392,6 +392,53 @@ impl<'p> Lower<'p> {
         Ok(())
     }
 
+    /// Emit one atomic RMW (split out of `emit_block` for line length).
+    /// `emit_block` routes only the two atomic variants here; anything
+    /// else is a caller bug, not a user input.
+    fn emit_rmw(&mut self, insn: &SsaInsn) -> Result<(), SsaError> {
+        match insn {
+            SsaInsn::AtomicAdd { size, base, offset, src } => {
+                self.emit_atomic_add(*size, *base, *offset, *src)
+            }
+            SsaInsn::FetchAdd { size, base, offset, src, dst } => {
+                self.emit_fetch_add(*size, *base, *offset, *src, *dst)
+            }
+            _ => unreachable!("non-atomic instruction routed to emit_rmw"),
+        }
+    }
+
+    /// Emit one fetch-returning atomic add. When the addend and result
+    /// versions share a home, a single `FetchAdd` suffices; otherwise
+    /// the addend moves into the result home first (multi-emit
+    /// precedent: `emit_call` shuffles arguments the same way).
+    fn emit_fetch_add(
+        &mut self,
+        size: MemSize,
+        base: SsaValue,
+        offset: i16,
+        src: SsaValue,
+        dst: Option<SsaValue>,
+    ) -> Result<(), SsaError> {
+        let base = self.require_home(base)?;
+        let addend = self.require_home(src)?;
+        let Some(result) = dst.map(|v| self.require_home(v)).transpose()? else {
+            // Dropped `r10` write: the fault is still observable, so the
+            // RMW emits against the addend's home.
+            self.out.push(Insn::FetchAdd { size, base, offset, src: addend });
+            return Ok(());
+        };
+        if result != addend {
+            self.out.push(Insn::Alu {
+                width: Width::B64,
+                op: AluOp::Mov,
+                dst: result,
+                src: Operand::Reg(addend),
+            });
+        }
+        self.out.push(Insn::FetchAdd { size, base, offset, src: result });
+        Ok(())
+    }
+
     /// Drive the whole lowering run, returning the instructions plus
     /// the renumbered subprogram call sites (empty for call-free
     /// programs) in output order.
@@ -651,8 +698,8 @@ impl<'p> Lower<'p> {
                     };
                     self.out.push(Insn::Store { size: *size, base, offset: *offset, src });
                 }
-                SsaInsn::AtomicAdd { size, base, offset, src } => {
-                    self.emit_atomic_add(*size, *base, *offset, *src)?;
+                insn @ (SsaInsn::AtomicAdd { .. } | SsaInsn::FetchAdd { .. }) => {
+                    self.emit_rmw(insn)?;
                 }
                 SsaInsn::Call { dst, func, args } => {
                     self.emit_call(*dst, *func, *args, start + k)?;
@@ -1037,6 +1084,7 @@ impl<'p> Lower<'p> {
                 SsaInsn::Load { .. }
                 | SsaInsn::Store { .. }
                 | SsaInsn::AtomicAdd { .. }
+                | SsaInsn::FetchAdd { .. }
                 | SsaInsn::Call { .. }
                 | SsaInsn::SubCall { .. }
                 | SsaInsn::Br { .. }

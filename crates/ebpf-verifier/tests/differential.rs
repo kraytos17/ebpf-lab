@@ -379,6 +379,12 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
             .prop_map(|(base, src, off)| Raw { op: 0xc3, dst: base, src, off, imm: 0 }),
         1 => (arb_mem_base(), arb_reg(), arb_stack_off())
             .prop_map(|(base, src, off)| Raw { op: 0xdb, dst: base, src, off, imm: 0 }),
+        // Fetch-returning adds (`imm 1`): same shapes, plus the
+        // register-clobber agreement between transfer and step.
+        1 => (arb_mem_base(), arb_reg(), arb_stack_off())
+            .prop_map(|(base, src, off)| Raw { op: 0xc3, dst: base, src, off, imm: 1 }),
+        1 => (arb_mem_base(), arb_reg(), arb_stack_off())
+            .prop_map(|(base, src, off)| Raw { op: 0xdb, dst: base, src, off, imm: 1 }),
         // Wide immediates: overflow-to-`Top` in `Range` arithmetic
         // against wrapping VM arithmetic. The small-imm arms above never
         // overflow, so this path is otherwise random-test-dark.

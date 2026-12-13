@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-isa`: `Insn::FetchAdd` for `STX` fetch-returning atomic adds
+  (opcodes `0xC3`/`0xDB` with `imm 1`); non-add atomic ops still fail
+  with `DecodeError::UnsupportedAtomic`.
+- `ebpf-vm`: execute fetch-adds as read-modify-write plus the old
+  value clobbered into the addend register (`ExecInsn::FetchAdd`;
+  `r10` keeps the frame pointer).
+- `ebpf-verifier`: `FetchAdd` transfer mirroring the atomic region
+  discipline with the addend clobbered to `Top`.
+- `ebpf-ssa`: `SsaInsn::FetchAdd` threaded through construction
+  (`r10` drops the define like `Load`), DCE roots, uses, and lowering
+  (emits `Mov` + `FetchAdd` when homes split).
+- CLI: fixtures `fetch_add.o` (clang-built double-fetch probes, exits
+  5 and 7) with disasm, verify, and run pins.
 - `ebpf-isa`: `Insn::AtomicAdd` for `STX` atomic mode (opcodes
   `0xC3`/`0xDB`, plain add only); every other atomic form fails loudly
   with the new `DecodeError::UnsupportedAtomic` instead of misdecoding

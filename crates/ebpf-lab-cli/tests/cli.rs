@@ -97,6 +97,25 @@ fn verify_and_run_atomic_add() {
 }
 
 #[test]
+fn disasm_shows_fetch_add() {
+    let out = run_ok(&["disasm", &fixture("fetch_add.o").to_string_lossy()]);
+    assert!(out.contains("lock "), "out: {out}");
+    assert!(out.contains("+= r1"), "out: {out}");
+    assert!(out.contains("+= r0"), "out: {out}");
+}
+
+#[test]
+fn verify_and_run_fetch_add() {
+    // Both entries verify (counters start zeroed in `.bss`); `w` exits
+    // 5, `dw` exits 7, pinning the old-value return end to end.
+    let out = run_ok(&["verify", &fixture("fetch_add.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("fetch_add.o").to_string_lossy()]);
+    assert!(out.contains("exit: 5"), "out: {out}");
+    assert!(out.contains("exit: 7"), "out: {out}");
+}
+
+#[test]
 fn run_reports_exit_code() {
     let out = run_ok(&["run", &fixture("arith.bin").to_string_lossy()]);
     assert!(out.contains("exit: 30"), "out: {out}");
