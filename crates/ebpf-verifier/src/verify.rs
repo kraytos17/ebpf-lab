@@ -516,11 +516,11 @@ impl HelperSignature for L4CsumReplace {
     }
 }
 
-/// Checksum-style offset proof for `bpf_xdp_adjust_head` (split out for
-/// line length and sharing with `check_csum_replace_offset`'s shape):
-/// the delta must be an exact scalar; the adjusted length must stay in
-/// `[0, packet_len + 256]`.
-fn check_adjust_head_offset(
+/// Checksum-style offset proof shared by the adjust helpers (split out
+/// for line length and sharing with `check_csum_replace_offset`'s
+/// shape): the delta must be an exact scalar; the adjusted length must
+/// stay in `[0, packet_len + 256]`.
+fn check_adjust_len_offset(
     state: &VerifierState,
     offset_reg: Reg,
     pc: usize,
@@ -569,7 +569,32 @@ pub struct XdpAdjustHead;
 
 impl HelperSignature for XdpAdjustHead {
     fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
-        let new_len = check_adjust_head_offset(state, Reg(2), pc)?;
+        let new_len = check_adjust_len_offset(state, Reg(2), pc)?;
+        state.packet_len = usize::try_from(new_len).ok();
+        for reg in &mut state.regs {
+            if matches!(reg, RegType::PacketPtr { .. }) {
+                *reg = RegType::Scalar(Range::Top);
+            }
+        }
+        Ok(RegType::Scalar(Range::exact(0)))
+    }
+}
+
+/// `bpf_xdp_adjust_tail` (func 65): `r2` is the signed byte delta
+/// (negative grows the tail with zeros, positive truncates it). `r1`
+/// is ignored like head. On success the packet length becomes
+/// `len - delta` and every `PacketPtr` register degrades to `Top`
+/// (conservative like head: the end moves, so absolute derivations
+/// are stale). `DataPtr`/`MutDataPtr`/`XdpMdPtr` stay valid (staged
+/// data and the context are unchanged). Effect is exact `r0 = 0`; no
+/// `may_write_memory` override (packet-only write: stack stays valid,
+/// packet loads are already `Top`).
+#[derive(Debug, Clone, Copy)]
+pub struct XdpAdjustTail;
+
+impl HelperSignature for XdpAdjustTail {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        let new_len = check_adjust_len_offset(state, Reg(2), pc)?;
         state.packet_len = usize::try_from(new_len).ok();
         for reg in &mut state.regs {
             if matches!(reg, RegType::PacketPtr { .. }) {
@@ -837,7 +862,7 @@ pub struct HelperSignatureRegistry;
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
     /// tail call, prandom, ktime, printk, smp id, redirect, redirect
-    /// map, csum diff, csum replace, xdp adjust head).
+    /// map, csum diff, csum replace, xdp adjust head, xdp adjust tail).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -855,6 +880,7 @@ impl HelperSignatureRegistry {
         static L3REPLACE: L3CsumReplace = L3CsumReplace;
         static L4REPLACE: L4CsumReplace = L4CsumReplace;
         static ADJUSTHEAD: XdpAdjustHead = XdpAdjustHead;
+        static ADJUSTTAIL: XdpAdjustTail = XdpAdjustTail;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -875,6 +901,7 @@ impl HelperSignatureRegistry {
             10 => Some(&L3REPLACE),
             11 => Some(&L4REPLACE),
             44 => Some(&ADJUSTHEAD),
+            65 => Some(&ADJUSTTAIL),
             _ => None,
         }
     }
@@ -3444,13 +3471,13 @@ mod tests {
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
     /// is 8, redirect is 23, redirect map is 51, csum diff is 28,
-    /// csum replace is 10/11, xdp adjust head is 44. The stale 43
-    /// stays dead so a typo'd id cannot silently revive the old
-    /// numbering.
+    /// csum replace is 10/11, xdp adjust head is 44, xdp adjust tail
+    /// is 65. The stale 43 stays dead so a typo'd id cannot silently
+    /// revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 65] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
@@ -3651,6 +3678,69 @@ mod tests {
         // The pre-existing packet pointer is stale (absolute offsets
         // shifted) and degrades to `Top`, so a load through it rejects
         // on the stack path (a `Top` scalar is no region pointer).
+        assert_eq!(state.regs[3], RegType::Scalar(Range::Top));
+        let load = Insn::Load {
+            size: ebpf_isa::MemSize::H,
+            dst: ebpf_isa::Reg(0),
+            base: ebpf_isa::Reg(3),
+            offset: 0,
+        };
+        assert!(matches!(
+            super::check_and_transfer(1, &load, &mut state, helpers).unwrap_err(),
+            VerifyError::TypeMismatch { .. }
+        ));
+        // Shrink to exactly empty verifies (length 0).
+        let mut empty = VerifierState::initial_xdp(Some(54), Vec::new());
+        empty.regs[2] = RegType::Scalar(Range::exact(54));
+        super::check_and_transfer(0, &call, &mut empty, helpers).unwrap();
+        assert_eq!(empty.packet_len, Some(0));
+        // Non-exact, over-shrink, and over-growth deltas reject.
+        for delta in [i64::MIN, -257, 55, 100] {
+            let mut bad = VerifierState::initial_xdp(Some(54), Vec::new());
+            bad.regs[2] = RegType::Scalar(Range::Interval { lo: delta, hi: delta });
+            assert!(
+                matches!(
+                    super::check_and_transfer(0, &call, &mut bad, helpers).unwrap_err(),
+                    VerifyError::InvalidXdpAdjust { .. }
+                ),
+                "delta {delta} should reject"
+            );
+        }
+        // A ranged delta cannot name an exact length: rejects.
+        let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
+        fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -4, hi: 4 });
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
+            VerifyError::InvalidXdpAdjust { .. }
+        ));
+        // No packet context rejects before the delta is even read.
+        let mut bare = VerifierState::initial();
+        bare.regs[2] = RegType::Scalar(Range::exact(-4));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
+            VerifyError::NoPacketContext { .. }
+        ));
+    }
+
+    /// Adjust-tail transfer: exact in-bounds delta updates the staged
+    /// length and clobbers prior packet pointers to `Top`; `r0` is
+    /// exact 0. Everything else rejects with its own variant.
+    #[test]
+    fn adjust_tail_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 65 };
+        // Grow by 4 on a 54-byte packet: length 58, `r0` exact 0.
+        let mut state = VerifierState::initial_xdp(Some(54), Vec::new());
+        state.regs[2] = RegType::Scalar(Range::exact(-4));
+        state.regs[3] = RegType::PacketPtr { offset: Range::exact(10) };
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.packet_len, Some(58));
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
+        // The pre-existing packet pointer is stale conservatively and
+        // degrades to `Top`, so a load through it rejects on the stack
+        // path (a `Top` scalar is no region pointer).
         assert_eq!(state.regs[3], RegType::Scalar(Range::Top));
         let load = Insn::Load {
             size: ebpf_isa::MemSize::H,

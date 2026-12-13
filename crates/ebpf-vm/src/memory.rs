@@ -546,6 +546,34 @@ impl MemoryView {
         Ok(())
     }
 
+    /// Resize the staged packet in place for `bpf_xdp_adjust_tail`:
+    /// positive `delta` truncates trailing bytes, negative appends that
+    /// many zero bytes. Bounds mirror [`packet_resize`](Self::packet_resize)
+    /// (non-negative result, growth cap `len + MAX_ADJUST_GROWTH`); only
+    /// the end moves, the front stays put.
+    pub(crate) fn packet_resize_tail(&mut self, delta: i32) -> Result<(), MemError> {
+        let packet = self.packet.as_mut().ok_or(MemError::NoPacket)?;
+        let len = packet.len();
+        let new_len = i64::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_sub(i64::from(delta)))
+            .filter(|&l| l >= 0)
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l <= len.saturating_add(MAX_ADJUST_GROWTH));
+        let Some(new_len) = new_len else {
+            return Err(MemError::OutOfBounds { addr: PACKET_BASE, size: 2 });
+        };
+        // Counts derive from the validated lengths, never from the raw
+        // delta — no truncation or sign casts.
+        if new_len < len {
+            packet.bytes.truncate(new_len);
+        } else if new_len > len {
+            packet.bytes.extend(core::iter::repeat_n(0, new_len - len));
+        }
+        self.refresh_xdp_md(new_len);
+        Ok(())
+    }
+
     /// Drop the loaded packet and zero the `xdp_md` context.
     pub fn clear_packet(&mut self) {
         self.packet = None;

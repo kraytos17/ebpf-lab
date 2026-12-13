@@ -227,6 +227,23 @@ fn disasm_verify_xdp_adjust_head() {
 }
 
 #[test]
+fn disasm_verify_xdp_adjust_tail() {
+    // Grow the tail by 4, re-derive the base from the context, load
+    // the zero-filled tail: exit 0 renders as `XDP_ABORTED (0)`.
+    let out = run_ok(&["disasm", &fixture("adjust_tail.bin").to_string_lossy()]);
+    assert!(out.contains("call 65"), "out: {out}");
+    let out =
+        run_ok(&["verify", "--packet-len", "54", &fixture("adjust_tail.bin").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("adjust_tail.bin").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+    ]);
+    assert!(out.contains("xdp: XDP_ABORTED (0)"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_xdp_csum_replace() {
     // `l3` fixes the IPv4 checksum at 24, `l4` the TCP checksum at 50;
     // exit 0 renders as `XDP_ABORTED (0)` (packet fixed in place).

@@ -189,7 +189,8 @@ impl HelperRegistry {
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
     /// `bpf_redirect` = 23, `bpf_redirect_map` = 51, `bpf_csum_diff` = 28,
     /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
-    /// `bpf_xdp_adjust_head` = 44, `bpf_loop` = 181).
+    /// `bpf_xdp_adjust_head` = 44, `bpf_xdp_adjust_tail` = 65,
+    /// `bpf_loop` = 181).
     /// Time and randomness are deterministic (a per-`Vm` tick and a
     /// fixed-seed xorshift), so runs are reproducible and agree across
     /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
@@ -211,6 +212,7 @@ impl HelperRegistry {
         r.insert(51, helper_bpf_redirect_map);
         r.insert(28, helper_csum_diff);
         r.insert(44, helper_xdp_adjust_head);
+        r.insert(65, helper_xdp_adjust_tail);
         r
     }
 
@@ -583,6 +585,20 @@ fn helper_xdp_adjust_head(vm: &mut Vm) -> StepResult {
     // statically, so accepted programs never land there; unverified
     // runs continue with the error code, never faulting.
     vm.regs[Reg(0)] = if vm.memory.packet_resize(delta).is_ok() { 0 } else { -22 };
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_xdp_adjust_tail` (func 65): `r2` is the signed byte delta
+/// (negative grows the tail with zeros, positive truncates it).
+/// `r1` is ignored (the machine never reads the context; redirect
+/// precedent — even `NotInit` passes).
+fn helper_xdp_adjust_tail(vm: &mut Vm) -> StepResult {
+    let delta = i32::try_from(vm.regs[Reg(2)]).unwrap_or(i32::MAX);
+    // Kernel `EINVAL` on failure: the verifier proves bounds
+    // statically, so accepted programs never land there; unverified
+    // runs continue with the error code, never faulting.
+    vm.regs[Reg(0)] = if vm.memory.packet_resize_tail(delta).is_ok() { 0 } else { -22 };
     vm.pc += 1;
     StepResult::Continue
 }
@@ -1913,6 +1929,48 @@ mod tests {
         assert_eq!(outcome, Ok(-22));
         assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
         let (vm, outcome) = run_adjust_head(-300, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(-22));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
+    }
+
+    /// `call 65` with `delta` on a packet of `content`; returns the
+    /// machine for post-run byte assertions.
+    fn run_adjust_tail(delta: i32, content: &[u8]) -> (Vm, RunOutcome) {
+        let prog = [w(0xb7, 2, 0, 0, delta), w(0x85, 0, 0, 0, 65), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        vm.install_xdp_packet(PacketBuffer::from(content.to_vec()));
+        let outcome = vm.run(10_000);
+        (vm, outcome)
+    }
+
+    #[test]
+    fn adjust_tail_shrink_drops_tail() {
+        // `delta=2` on `[1,2,3,4]`: exit 0, bytes `[1,2]`, len 2.
+        let (vm, outcome) = run_adjust_tail(2, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 2), Ok(vec![1, 2]));
+        assert_eq!(vm.memory.packet_len(), Some(2));
+    }
+
+    #[test]
+    fn adjust_tail_grow_appends_zeros() {
+        // `delta=-2` on `[1,2]`: exit 0, bytes `[1,2,0,0]`, len 4.
+        let (vm, outcome) = run_adjust_tail(-2, &[1, 2]);
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 0, 0]));
+        assert_eq!(vm.memory.packet_len(), Some(4));
+    }
+
+    #[test]
+    fn adjust_tail_rejects_unbounded_deltas() {
+        // Over-shrink (`delta=5` on len 4) and over-growth
+        // (`delta=-300`) both exit `-22` with the packet untouched.
+        let (vm, outcome) = run_adjust_tail(5, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(-22));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
+        let (vm, outcome) = run_adjust_tail(-300, &[1, 2, 3, 4]);
         assert_eq!(outcome, Ok(-22));
         assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
     }
