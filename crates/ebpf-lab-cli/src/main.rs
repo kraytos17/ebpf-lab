@@ -666,7 +666,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
             }
         };
         let mut vm = if stores.is_empty() {
-            ebpf_vm::Vm::new(prog.insns)
+            ebpf_vm::Vm::new_with_builtins(prog.insns)
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
@@ -782,7 +782,7 @@ fn cmd_xdp(
         // Verified: stage the packet and step manually so `--trace` can
         // annotate packet loads with decoded header fields.
         let mut vm = if stores.iter().all(Option::is_none) {
-            ebpf_vm::Vm::new(prog.insns)
+            ebpf_vm::Vm::new_with_builtins(prog.insns)
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };

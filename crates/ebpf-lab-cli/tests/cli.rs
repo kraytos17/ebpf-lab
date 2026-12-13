@@ -158,6 +158,18 @@ fn run_loop_reports_exit_code() {
 }
 
 #[test]
+fn run_executes_builtin_helpers() {
+    // Previously these faulted with `UnknownHelper` on stdout; the
+    // builtins registry executes them (printk is silent, first tick 0).
+    let out = run_ok(&["run", &fixture("helper_printk.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 0"), "out: {out}");
+    assert!(!out.contains("unknown helper"), "out: {out}");
+    let out = run_ok(&["run", &fixture("helper_ktime.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 0"), "out: {out}");
+    assert!(!out.contains("unknown helper"), "out: {out}");
+}
+
+#[test]
 fn run_trace_shows_steps() {
     let out = run_ok(&["run", "--trace", &fixture("mov_exit.bin").to_string_lossy()]);
     assert!(out.contains("PC 0"), "out: {out}");

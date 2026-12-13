@@ -366,7 +366,7 @@ pick it up automatically → add accept/reject + exit-code pins → `just
 fixtures-check` green.
 
 **Add a helper**: VM impl (`HelperFn` in `ebpf-vm/src/lib.rs`, register in
-`with_map_helpers`) + verifier signature (`HelperSignature` impl +
+`with_builtins`) + verifier signature (`HelperSignature` impl +
 `static` + match arm in `verify.rs`) + fixture + accept test + differential
 entry + CLI smoke (`verify`/`run`). Pure helpers return tight ranges;
 effectful ones set `may_write_memory`.

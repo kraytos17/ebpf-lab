@@ -182,16 +182,23 @@ impl HelperRegistry {
         Self::default()
     }
 
-    /// Registry with the map helpers (`bpf_map_lookup_elem` = 1,
-    /// `bpf_map_update_elem` = 2, `bpf_map_delete_elem` = 3,
-    /// `bpf_tail_call` = 12).
+    /// Registry with every built-in helper: the map helpers
+    /// (`bpf_map_lookup_elem` = 1, `bpf_map_update_elem` = 2,
+    /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
+    /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
+    /// `bpf_get_prandom_u32` = 43). Time and randomness are
+    /// deterministic (a per-`Vm` tick and a fixed-seed xorshift), so
+    /// runs are reproducible and agree across optimization.
     #[must_use]
-    pub fn with_map_helpers() -> Self {
+    pub fn with_builtins() -> Self {
         let mut r = Self::default();
         r.insert(1, helper_map_lookup);
         r.insert(2, helper_map_update);
         r.insert(3, helper_map_delete);
+        r.insert(5, helper_ktime_get_ns);
+        r.insert(6, helper_trace_printk);
         r.insert(12, helper_tail_call);
+        r.insert(43, helper_get_prandom_u32);
         r
     }
 
@@ -347,6 +354,42 @@ fn helper_tail_call(vm: &mut Vm) -> StepResult {
     StepResult::Continue
 }
 
+/// `bpf_ktime_get_ns` (func 5): no wall clock in the lab — returns the
+/// per-`Vm` tick (starting at 0) and advances it, so runs are
+/// reproducible and agree across optimization. Ticks stay inside the
+/// verifier's `[0, i64::MAX]` until the heat death of the test suite.
+fn helper_ktime_get_ns(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = i64::try_from(vm.clock).unwrap_or(i64::MAX);
+    vm.clock = vm.clock.wrapping_add(1);
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_trace_printk` (func 6): no trace pipe in the lab — silent,
+/// returns 0. The verifier already models the return as `Top`.
+fn helper_trace_printk(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = 0;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_get_prandom_u32` (func 43): fixed-seed xorshift64* masked to
+/// `[0, i32::MAX]`, matching the verifier's range. Deterministic across
+/// VMs, so runs are reproducible and agree across optimization.
+fn helper_get_prandom_u32(vm: &mut Vm) -> StepResult {
+    let mut x = vm.rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    vm.rng = x;
+    // Truncation is the hash: keep 31 bits, zero-extended like `alu32`.
+    #[allow(clippy::cast_possible_truncation)]
+    let value = (x >> 33) as u32 & 0x7FFF_FFFF;
+    vm.regs[Reg(0)] = i64::from(value);
+    vm.pc += 1;
+    StepResult::Continue
+}
+
 /// Register file `r0`–`r10`.
 ///
 /// Indexed only by [`Reg`], so an out-of-range access is
@@ -418,6 +461,8 @@ pub struct Vm {
     call_sites: Vec<usize>,
     tail_depth: usize,
     tail_programs: Vec<TailEntry>,
+    clock: u64,
+    rng: u64,
 }
 
 /// One tail-call target staged by [`Vm::install_tail_programs`]: the
@@ -463,10 +508,12 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            clock: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
-    /// New machine with map helpers registered and `descs` installed.
+    /// New machine with built-in helpers registered and `descs` installed.
     ///
     /// # Errors
     ///
@@ -475,7 +522,29 @@ impl Vm {
         Ok(Self::new_with_stores(insns, build_stores(descs)?))
     }
 
-    /// New machine with prebuilt map stores installed (plus map helpers).
+    /// New machine with built-in helpers and no maps (for mapless runs:
+    /// map helpers miss gracefully on the empty table).
+    #[must_use]
+    pub fn new_with_builtins(insns: Vec<Insn>) -> Self {
+        let exec = load(&insns);
+        Self {
+            regs: Regs::zeroed_with_frame_pointer(),
+            pc: 0,
+            insns,
+            exec,
+            memory: MemoryView::default(),
+            helpers: HelperRegistry::with_builtins(),
+            maps: Vec::new(),
+            call_stack: Vec::new(),
+            call_sites: Vec::new(),
+            tail_depth: 0,
+            tail_programs: Vec::new(),
+            clock: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    /// New machine with prebuilt map stores installed (plus builtins).
     ///
     /// Prefer this over [`new_with_maps`](Self::new_with_maps) when running
     /// several programs against one `--maps` file: descriptors are
@@ -491,12 +560,14 @@ impl Vm {
             insns,
             exec,
             memory: MemoryView::default(),
-            helpers: HelperRegistry::with_map_helpers(),
+            helpers: HelperRegistry::with_builtins(),
             maps,
             call_stack: Vec::new(),
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            clock: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -518,6 +589,8 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            clock: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -1299,6 +1372,43 @@ mod tests {
             w(0x95, 0, 0, 0, 0),
         ];
         assert_eq!(run_asm(&prog), Ok(42));
+    }
+
+    /// Run with builtins registered and no maps installed.
+    fn run_builtins(words: &[[u8; 8]]) -> RunOutcome {
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        Vm::new_with_builtins(insns).run(10_000)
+    }
+
+    #[test]
+    fn ktime_ticks_from_zero() {
+        // Two ticks in one program return 0 then 1 (exit pins the sum).
+        let prog = [
+            w(0x85, 0, 0, 0, 5),
+            w(0xbf, 1, 0, 0, 0),
+            w(0x85, 0, 0, 0, 5),
+            w(0x0f, 0, 1, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_builtins(&prog), Ok(1));
+    }
+
+    #[test]
+    fn prandom_is_deterministic_and_ranged() {
+        // `call 43; exit` twice on fresh machines: identical exits, and
+        // the value lands in the verifier's `[0, i32::MAX]`.
+        let prog = [w(0x85, 0, 0, 0, 43), w(0x95, 0, 0, 0, 0)];
+        let first = run_builtins(&prog);
+        let second = run_builtins(&prog);
+        assert_eq!(first, second);
+        assert!(matches!(first, Ok(v) if (0..=i64::from(i32::MAX)).contains(&v)));
+    }
+
+    #[test]
+    fn printk_returns_zero_silently() {
+        let prog = [w(0x85, 0, 0, 0, 6), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_builtins(&prog), Ok(0));
     }
 
     #[test]

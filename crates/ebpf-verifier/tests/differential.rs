@@ -40,7 +40,9 @@ fn load_fixture(name: &str) -> Vec<ebpf_isa::Insn> {
 }
 
 fn vm_memory_clean(insns: &[ebpf_isa::Insn]) -> bool {
-    let mut vm = Vm::new(insns.to_vec());
+    // Builtins, not the empty registry: accepted helper calls execute
+    // for real (deterministic) instead of faulting `UnknownHelper`.
+    let mut vm = Vm::new_with_builtins(insns.to_vec());
     !matches!(vm.run(10_000), Err(VmError::Memory(_)))
 }
 

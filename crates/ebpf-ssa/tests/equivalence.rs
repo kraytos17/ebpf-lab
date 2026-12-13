@@ -135,9 +135,12 @@ fn plain_fixtures_agree() {
     ] {
         let bytes = fixture(name);
         let insns = ebpf_isa::decode_program(&bytes).unwrap();
-        let expected = Vm::new(insns).run(STEPS);
+        // Builtins, not the empty registry: helper fixtures must execute
+        // for real on both sides (deterministic, so agreement holds)
+        // instead of agreeing on a paired `UnknownHelper` fault.
+        let expected = Vm::new_with_builtins(insns).run(STEPS);
         let lowered = optimize_bytes(&bytes).unwrap_or_else(|| panic!("{name} should lower"));
-        let actual = Vm::new(lowered).run(STEPS);
+        let actual = Vm::new_with_builtins(lowered).run(STEPS);
         assert!(same_outcome(&actual, &expected), "{name}: {actual:?} != {expected:?}");
     }
 }
