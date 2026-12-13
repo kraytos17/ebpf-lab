@@ -142,6 +142,15 @@ pub enum VerifyError {
         /// PC of the call instruction.
         pc: usize,
     },
+    /// Malformed redirect: a non-`DevMap` exact fd or a non-`Scalar`
+    /// index/flags. The runtime always succeeds, but these shapes can
+    /// never name a valid redirect target, so they reject fail-closed
+    /// rather than blessing dead config.
+    #[error("invalid redirect_map at pc {pc}")]
+    InvalidRedirectMap {
+        /// PC of the call instruction.
+        pc: usize,
+    },
     /// Malformed `bpf_loop` call: nonzero `flags`, a non-exact or
     /// unbounded iteration count, an unlinked callback target, or a
     /// non-stack callback context. The loop must name a statically

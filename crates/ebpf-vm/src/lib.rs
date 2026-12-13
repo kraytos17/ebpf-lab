@@ -187,9 +187,9 @@ impl HelperRegistry {
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
-    /// `bpf_redirect` = 23, `bpf_csum_diff` = 28, `bpf_l3_csum_replace`
-    /// = 10, `bpf_l4_csum_replace` = 11, `bpf_xdp_adjust_head` = 44,
-    /// `bpf_loop` = 181).
+    /// `bpf_redirect` = 23, `bpf_redirect_map` = 51, `bpf_csum_diff` = 28,
+    /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
+    /// `bpf_xdp_adjust_head` = 44, `bpf_loop` = 181).
     /// Time and randomness are deterministic (a per-`Vm` tick and a
     /// fixed-seed xorshift), so runs are reproducible and agree across
     /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
@@ -208,6 +208,7 @@ impl HelperRegistry {
         r.insert(12, helper_tail_call);
         r.insert(181, helper_bpf_loop);
         r.insert(23, helper_bpf_redirect);
+        r.insert(51, helper_bpf_redirect_map);
         r.insert(28, helper_csum_diff);
         r.insert(44, helper_xdp_adjust_head);
         r
@@ -453,6 +454,17 @@ fn helper_get_smp_processor_id(vm: &mut Vm) -> StepResult {
 /// ifindex/flags succeed with `XDP_REDIRECT`, matching the verifier's
 /// exact-4 range. Arguments are ignored (never read).
 fn helper_bpf_redirect(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = 4;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_redirect_map` (func 51): no interfaces or DMA in the lab — any
+/// map/index/flags succeed with `XDP_REDIRECT`, matching the
+/// verifier's exact-4 range. Arguments are ignored (never read): the
+/// verifier proves the devmap-fd shape, so unverified runs fail soft
+/// with 4, never fault.
+fn helper_bpf_redirect_map(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = 4;
     vm.pc += 1;
     StepResult::Continue
@@ -1739,6 +1751,15 @@ mod tests {
         // `call 23; exit` on zeroed regs yields 4: arguments are ignored,
         // and the lab has no interfaces, so every redirect succeeds.
         let prog = [w(0x85, 0, 0, 0, 23), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_builtins(&prog), Ok(4));
+    }
+
+    #[test]
+    fn redirect_map_returns_xdp_redirect() {
+        // `call 51; exit` on zeroed regs yields 4: the devmap shape is
+        // a verifier-time check, so the runtime ignores arguments and
+        // fails soft exactly like `redirect`.
+        let prog = [w(0x85, 0, 0, 0, 51), w(0x95, 0, 0, 0, 0)];
         assert_eq!(run_builtins(&prog), Ok(4));
     }
 

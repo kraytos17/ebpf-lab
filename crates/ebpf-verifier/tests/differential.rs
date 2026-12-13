@@ -317,6 +317,8 @@ fn arb_calls() -> impl Strategy<Value = Raw> {
         1 => arb_call(11),
         // Adjust head: rejection paths (no packet context here).
         1 => arb_call(44),
+        // Redirect map: rejection paths (no maps staged here).
+        1 => arb_call(51),
         // Loop helper: rejection paths (no entries staged here).
         1 => arb_call(181),
     ]

@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `ebpf-verifier`/`ebpf-vm`: `bpf_redirect_map` (func 51) with the new
+  `InvalidRedirectMap` rejection (non-devmap fd, non-scalar index/flags;
+  fuzzy fd still falls through exact 4 — the runtime has no miss path)
+  plus `MapType::DevMap` sharing array storage; fixtures
+  `redirect_map.o` (exit 4 both entries) and `maps_redirect.json` with
+  disasm, verify, run, and xdp pins.
+
 ## [0.13.0] - 2026-12-13
 
 ### Added

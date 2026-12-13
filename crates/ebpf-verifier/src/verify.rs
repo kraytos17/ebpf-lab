@@ -785,6 +785,47 @@ impl HelperSignature for TailCall {
     }
 }
 
+/// `bpf_redirect_map` (func 51): `r1` = devmap fd, `r2` = index,
+/// `r3` = flags.
+///
+/// A hit always redirects, so the fallthrough state is exactly
+/// `XDP_REDIRECT` (4) — even for a fuzzy fd, since a taken redirect
+/// cannot reach the fallthrough. The call site only pins the shapes
+/// that make the redirect valid: a `DevMap` fd and initialized
+/// scalar index/flags (flags stay lenient: the lab broadcasts
+/// nothing, so every flag value executes identically).
+#[derive(Debug, Clone, Copy)]
+pub struct RedirectMap;
+
+impl HelperSignature for RedirectMap {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        // The runtime yields 4 unconditionally (no miss path: a bad
+        // shape is a verifier-time rejection, not a runtime fork), so
+        // the fallthrough is exact 4 even for a fuzzy fd — unlike a
+        // tail-call miss, there is no 0-valued path to join.
+        let Some(fd) = map_fd_in(state, Reg(1), pc)? else {
+            return Ok(RegType::Scalar(Range::exact(4)));
+        };
+        let Some(desc) = map_desc(state, fd) else {
+            return Err(VerifyError::BadMapFd { pc, fd });
+        };
+        if desc.map_type != ebpf_vm::MapType::DevMap {
+            return Err(VerifyError::InvalidRedirectMap { pc });
+        }
+        match &state.regs[Reg(2).index()] {
+            RegType::Scalar(_) => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 2 }),
+            _ => return Err(VerifyError::InvalidRedirectMap { pc }),
+        }
+        match &state.regs[Reg(3).index()] {
+            RegType::Scalar(_) => {}
+            RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 3 }),
+            _ => return Err(VerifyError::InvalidRedirectMap { pc }),
+        }
+        Ok(RegType::Scalar(Range::exact(4)))
+    }
+}
+
 /// Registry of known helper signatures, keyed by helper id.
 ///
 /// Zero-sized: lookups are a `match` over `&'static` instances, so there
@@ -795,8 +836,8 @@ pub struct HelperSignatureRegistry;
 
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
-    /// tail call, prandom, ktime, printk, smp id, redirect, csum diff,
-    /// csum replace, xdp adjust head).
+    /// tail call, prandom, ktime, printk, smp id, redirect, redirect
+    /// map, csum diff, csum replace, xdp adjust head).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -818,6 +859,7 @@ impl HelperSignatureRegistry {
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
         static TAILCALL: TailCall = TailCall;
+        static REDIRECTMAP: RedirectMap = RedirectMap;
         match func {
             1 => Some(&LOOKUP),
             2 => Some(&UPDATE),
@@ -828,6 +870,7 @@ impl HelperSignatureRegistry {
             6 => Some(&PRINTK),
             8 => Some(&SMP),
             23 => Some(&REDIRECT),
+            51 => Some(&REDIRECTMAP),
             28 => Some(&CSUMDIFF),
             10 => Some(&L3REPLACE),
             11 => Some(&L4REPLACE),
@@ -3129,6 +3172,78 @@ mod tests {
         ));
     }
 
+    /// Redirect-map transfer: exact devmap fd plus initialized scalar
+    /// index/flags falls through `r0` exact 4; every other fd shape
+    /// rejects with its own variant (fuzzy fd still yields 4 — the
+    /// runtime has no miss path, so there is no 0 to join).
+    #[test]
+    fn redirect_map_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let prog_desc = || ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::DevMap,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 2,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: None,
+        };
+        let hash_desc = || ebpf_vm::MapDesc { map_type: ebpf_vm::MapType::Hash, ..prog_desc() };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 51 };
+        // Valid shape: fallthrough `r0` is exact 4.
+        let mut state = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        state.regs[1] = RegType::Scalar(Range::exact(1));
+        state.regs[2] = RegType::Scalar(Range::exact(0));
+        state.regs[3] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(4)));
+        // Non-devmap fd and pointer index are malformed calls.
+        let mut hashy = VerifierState::initial_xdp(Some(64), vec![None, Some(hash_desc())]);
+        hashy.regs[1] = RegType::Scalar(Range::exact(1));
+        hashy.regs[2] = RegType::Scalar(Range::exact(0));
+        hashy.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut hashy, helpers).unwrap_err(),
+            VerifyError::InvalidRedirectMap { .. }
+        ));
+        let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        ptr_idx.regs[1] = RegType::Scalar(Range::exact(1));
+        ptr_idx.regs[2] = RegType::MapPtr { fd: 1 };
+        ptr_idx.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
+            VerifyError::InvalidRedirectMap { .. }
+        ));
+        // Uninitialized fd reads as uninitialized.
+        let mut plain = VerifierState::initial_with_maps(vec![None, Some(prog_desc())]);
+        plain.regs[2] = RegType::Scalar(Range::exact(0));
+        plain.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
+            VerifyError::UninitRegister { reg: 1, .. }
+        ));
+        // Unknown exact fd rejects like the other map helpers.
+        let mut bad_fd = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        bad_fd.regs[1] = RegType::Scalar(Range::exact(99));
+        bad_fd.regs[2] = RegType::Scalar(Range::exact(0));
+        bad_fd.regs[3] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
+            VerifyError::BadMapFd { .. }
+        ));
+        // Fuzzy fd still falls through exact 4: every runtime path
+        // yields 4, so there is no miss value to join.
+        let mut fuzzy = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
+        fuzzy.regs[1] = RegType::Scalar(Range::Top);
+        fuzzy.regs[2] = RegType::Scalar(Range::exact(0));
+        fuzzy.regs[3] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap();
+        assert_eq!(fuzzy.regs[0], RegType::Scalar(Range::exact(4)));
+    }
+
     /// `bpf_loop` with an exact trip count verifies the callback with the
     /// index range, composes `nr x body` into `loop_costs`, and returns
     /// the count range: `r0` is `[0, nr]`, the stack context passes
@@ -3328,13 +3443,14 @@ mod tests {
 
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
-    /// is 8, redirect is 23, csum diff is 28, csum replace is 10/11,
-    /// xdp adjust head is 44. The stale 43 stays dead so a typo'd id
-    /// cannot silently revive the old numbering.
+    /// is 8, redirect is 23, redirect map is 51, csum diff is 28,
+    /// csum replace is 10/11, xdp adjust head is 44. The stale 43
+    /// stays dead so a typo'd id cannot silently revive the old
+    /// numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");

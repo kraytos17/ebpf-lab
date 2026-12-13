@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus sixteen clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus seventeen clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The fifty-seven programs
+## The fifty-eight programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -66,6 +66,7 @@ the raw decoder).
 | `fetch_add.o` | 2 × 7 slots (2 × 6insns) | Clang `-O2` XDP prog with two entries, each double-fetching a zeroed `.bss` counter (`wcounter`/`dcounter`) via `R_BPF_64_64` relocs; W entry exits 5, DW entry exits 7 | 5 and 7 | Fetch-returning atomics: the old value returns into the addend register (second fetch reuses updated memory plus the first result). Generated with clang 23.1.7 from `fetch_add.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `tail_call.o` | 3 entries (5/2/5 insns) | Clang `-O2` XDP prog: `try` tail-calls index 0 (`target`, exits 7), `miss` tail-calls past-the-table index 5 and falls through (exits 1); one `R_BPF_64_64` reloc per calling entry at slot 0 | 7, 7, 1 | Prog-array dispatch: `maps_tail.json` maps key 0 to the target position; a zeroed slot would read as entry 0, so the miss uses a past-the-table value. Generated with clang 23.1.7 from `tail_call.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `loop.o` | 2 entries (10/9 insns + 5 shared) | Clang `-O2` XDP prog: `loop` runs a `noinline` callback 4 times over a stack sum via one `R_BPF_64_64` function-address reloc naming `.text` (exits 6); `badflags` returns the flags-1 call inline (exits -22) | 6, -22 | `bpf_loop` linking + verifier transfer + VM loop-state machine. Generated with clang 23.1.7 from `loop.c` below; fuzz corpus excludes it (`*.bin` only) |
+| `redirect_map.o` | 2 entries (5/5 insns) | Clang `-O2` XDP prog: `tx` redirects through a devmap via one `R_BPF_64_64` reloc naming `tx_map` (exits 4); `badmap` names a hash map and rejects with `InvalidRedirectMap` (exits 4 at runtime) | 4, 4 | `bpf_redirect_map` fd-shape gate + always-succeed runtime. Generated with clang 23.1.7 from `redirect_map.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -327,6 +328,50 @@ int xdp_bad(void *ctx) {
 }
 ```
 
+`redirect_map.c` → `redirect_map.o` (`-O2`; `.type = 14` documents
+intent only — linking is name-based, so the runtime reads the kind
+from `maps_redirect.json`):
+
+```c
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+
+struct bpf_map_def {
+    __u32 type;
+    __u32 key_size;
+    __u32 value_size;
+    __u32 max_entries;
+};
+
+struct bpf_map_def __attribute__((section(".maps"), used)) tx_map = {
+    .type = 14 /* BPF_MAP_TYPE_DEVMAP */,
+    .key_size = 4,
+    .value_size = 4,
+    .max_entries = 2,
+};
+
+struct bpf_map_def __attribute__((section(".maps"), used)) other_map = {
+    .type = 1 /* BPF_MAP_TYPE_HASH */,
+    .key_size = 4,
+    .value_size = 8,
+    .max_entries = 16,
+};
+
+static __u64 (*bpf_redirect_map)(void *, __u64, __u64) = (void *)51;
+
+__attribute__((section("xdp/tx"), used))
+int xdp_tx(void *ctx) {
+    (void)ctx;
+    return (int)bpf_redirect_map(&tx_map, 0, 0);
+}
+
+__attribute__((section("xdp/badmap"), used))
+int xdp_bad(void *ctx) {
+    (void)ctx;
+    return (int)bpf_redirect_map(&other_map, 0, 0);
+}
+```
+
 `btf_typed_map.c` → `btf_typed_map.o` (`-O2 -g`; `-g` keeps `.BTF` so
 the loader can stage the `my_val` struct layout; `lossy_*` casts keep
 clang from folding the map-fd `ld_imm_dw` reloc slot away):
@@ -398,6 +443,7 @@ stack:     mov r1, 42 / *(dw *)(r10 + -8) = r1 / r0 = *(dw *)(r10 + -8) / exit
 - `maps_example.json`: `--maps` demo (fd 1 hash + fd 2 array with initial values)
 - `maps_named.json`: `--maps` link demo (fd 1 hash named `my_map`, empty) for `reloc_map_lookup.o`
 - `maps_tail.json`: `--maps` prog-array demo (fd 1, key 0 → target entry, key 5 → past-the-table) for `tail_call.o`
+- `maps_redirect.json`: `--maps` devmap demo (fd 1 devmap named `tx_map` with key 0 → ifindex 1, fd 2 hash named `other_map`) for `redirect_map.o`
 
 ## Adding a fixture
 

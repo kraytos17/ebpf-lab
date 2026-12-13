@@ -178,6 +178,38 @@ fn disasm_verify_run_xdp_redirect() {
 }
 
 #[test]
+fn disasm_verify_run_xdp_redirect_map() {
+    // `tx` redirects through the devmap (exit 4); `badmap` names a
+    // hash map and rejects with the redirect_map variant.
+    let out = run_ok(&["disasm", &fixture("redirect_map.o").to_string_lossy()]);
+    assert!(out.contains("call 51"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_redirect.json").to_string_lossy(),
+        &fixture("redirect_map.o").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("invalid redirect_map"), "out: {out}");
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_redirect.json").to_string_lossy(),
+        &fixture("redirect_map.o").to_string_lossy(),
+    ]);
+    assert_eq!(out.matches("exit: 4").count(), 2, "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("redirect_map.o").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+        "--maps",
+        &fixture("maps_redirect.json").to_string_lossy(),
+    ]);
+    assert!(out.contains("XDP_REDIRECT (4)"), "out: {out}");
+    assert!(out.contains("invalid redirect_map"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_xdp_adjust_head() {
     // Grow by 4, re-derive the base from the context, load the
     // zero-filled head: exit 0 renders as `XDP_ABORTED (0)`.

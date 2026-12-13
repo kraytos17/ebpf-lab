@@ -37,6 +37,12 @@ pub enum MapType {
     /// values are 4-byte program indices and only `lookup` is meaningful
     /// (updates share the array path; the tail-call helper reads them).
     ProgArray,
+    /// Device map for `bpf_redirect_map`: index-addressed like `Array`;
+    /// values are 4-byte interface indices. Only the descriptor kind
+    /// matters (the redirect helper always succeeds with `XDP_REDIRECT`),
+    /// so storage shares the array body.
+    #[serde(rename = "devmap")]
+    DevMap,
     /// Hash map with least-recently-used eviction at capacity.
     LruArray,
 }
@@ -48,6 +54,7 @@ impl fmt::Display for MapType {
             Self::Hash => write!(f, "hash"),
             Self::Array => write!(f, "array"),
             Self::ProgArray => write!(f, "prog_array"),
+            Self::DevMap => write!(f, "devmap"),
             Self::LruArray => write!(f, "lru_array"),
         }
     }
@@ -353,6 +360,12 @@ impl MapStore {
                 desc.fd, desc.key_size, desc.value_size
             )));
         }
+        if desc.map_type == MapType::DevMap && (desc.key_size != 4 || desc.value_size != 4) {
+            return Err(MapError::InvalidDesc(format!(
+                "devmap fd {} needs key_size 4 and value_size 4, got {}/{}",
+                desc.fd, desc.key_size, desc.value_size
+            )));
+        }
 
         let mut initial: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(desc.initial.len());
         for (k, v) in &desc.initial {
@@ -375,14 +388,6 @@ impl MapStore {
                 let data: HashMap<Vec<u8>, Vec<u8>> = initial.into_iter().collect();
                 Ok(Self::Hash { desc, data })
             }
-            MapType::Array => {
-                let mut data = vec![vec![0u8; desc.value_size]; desc.max_entries];
-                for (k, v) in initial {
-                    let idx = array_index(&k, desc.max_entries)?;
-                    data[idx] = v;
-                }
-                Ok(Self::Array { desc, data })
-            }
             MapType::ProgArray => {
                 let mut data = vec![vec![0u8; desc.value_size]; desc.max_entries];
                 for (k, v) in initial {
@@ -390,6 +395,14 @@ impl MapStore {
                     data[idx] = v;
                 }
                 Ok(Self::ProgArray { desc, data })
+            }
+            MapType::Array | MapType::DevMap => {
+                let mut data = vec![vec![0u8; desc.value_size]; desc.max_entries];
+                for (k, v) in initial {
+                    let idx = array_index(&k, desc.max_entries)?;
+                    data[idx] = v;
+                }
+                Ok(Self::Array { desc, data })
             }
             MapType::LruArray => {
                 let mut data = HashMap::with_capacity(desc.max_entries);
