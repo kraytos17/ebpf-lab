@@ -146,6 +146,20 @@ fn verify_and_run_tail_call() {
 }
 
 #[test]
+fn disasm_verify_run_bpf_loop() {
+    // `loop` runs the callback 4 times over a stack sum (exits 6);
+    // `badflags` returns the flags rejection inline (exits -22).
+    let out = run_ok(&["disasm", &fixture("loop.o").to_string_lossy()]);
+    assert!(out.contains("call 181"), "out: {out}");
+    let out = run_ok(&["verify", &fixture("loop.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("invalid bpf_loop call"), "out: {out}");
+    let out = run_ok(&["run", &fixture("loop.o").to_string_lossy()]);
+    assert!(out.contains("exit: 6"), "out: {out}");
+    assert!(out.contains("exit: -22"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_run_xdp_redirect() {
     // No packet, no maps: the helper touches neither. `xdp` renders the
     // redirect disposition the exit code already encodes.

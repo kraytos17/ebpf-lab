@@ -1,7 +1,7 @@
 # Test fixtures
 
 Hand-assembled eBPF programs (flat `.bin`: raw little-endian 8-byte words,
-no ELF wrapper), plus eleven clang-built objects (`.o`, see below). Total ~9 KB
+no ELF wrapper), plus sixteen clang-built objects (`.o`, see below). Total ~9 KB
 of programs.
 
 They load at compile time via `include_bytes!`, so they must exist before
@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The fifty programs
+## The fifty-seven programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
@@ -65,6 +65,7 @@ the raw decoder).
 | `btf_typed_map.o` | 2 × 9 slots (2 × 8insns) | Clang `-O2 -g` XDP prog with two entries sharing one `my_map` hash map (8 B value: two `__u32` struct members); one `R_BPF_64_64` reloc per entry at slot 2 | 0 (empty-map miss → early exit) | BTF member bounds: the in-member entry (`offsets 0, 4`) verifies, the cross-member twin (`offset 2`) rejects with `MapMemberOutOfBounds` before alignment; size mismatch with `maps_named.json` `value_size` is a fatal config error. Generated with clang 23.1.5 from `btf_typed_map.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `fetch_add.o` | 2 × 7 slots (2 × 6insns) | Clang `-O2` XDP prog with two entries, each double-fetching a zeroed `.bss` counter (`wcounter`/`dcounter`) via `R_BPF_64_64` relocs; W entry exits 5, DW entry exits 7 | 5 and 7 | Fetch-returning atomics: the old value returns into the addend register (second fetch reuses updated memory plus the first result). Generated with clang 23.1.7 from `fetch_add.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `tail_call.o` | 3 entries (5/2/5 insns) | Clang `-O2` XDP prog: `try` tail-calls index 0 (`target`, exits 7), `miss` tail-calls past-the-table index 5 and falls through (exits 1); one `R_BPF_64_64` reloc per calling entry at slot 0 | 7, 7, 1 | Prog-array dispatch: `maps_tail.json` maps key 0 to the target position; a zeroed slot would read as entry 0, so the miss uses a past-the-table value. Generated with clang 23.1.7 from `tail_call.c` below; fuzz corpus excludes it (`*.bin` only) |
+| `loop.o` | 2 entries (10/9 insns + 5 shared) | Clang `-O2` XDP prog: `loop` runs a `noinline` callback 4 times over a stack sum via one `R_BPF_64_64` function-address reloc naming `.text` (exits 6); `badflags` returns the flags-1 call inline (exits -22) | 6, -22 | `bpf_loop` linking + verifier transfer + VM loop-state machine. Generated with clang 23.1.7 from `loop.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `core_target.o` | 2 slots (2insns) | Target BTF with reordered fields | target BTF | Clang 23.1.5, `-target bpf -O2 -g`; moves `task_struct.pid` to byte offset 8 |
 
 ## Probe sources
@@ -292,6 +293,37 @@ __attribute__((section("xdp/miss"), used))
 int xdp_miss(void *ctx) {
     bpf_tail_call(ctx, &jmp_table, 5);
     return 1;
+}
+```
+
+`loop.c` → `loop.o` (`-O2`; the callback address arrives as an
+`R_BPF_64_64` function-address reloc on the `ld_imm64` slot; the reject
+entry returns the helper result so `run` pins the `-22` inline):
+
+```c
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+
+static __u64 (*bpf_loop)(__u32, void *, void *, __u64) = (void *)181;
+
+static __attribute__((noinline)) __u64 cb(__u32 i, void *ctx) {
+    *(__u32 *)ctx += i;
+    return 0;
+}
+
+__attribute__((section("xdp/loop"), used))
+int xdp_loop(void *ctx) {
+    (void)ctx;
+    __u32 sum = 0;
+    (void)bpf_loop(4, cb, &sum, 0);
+    return (int)sum;
+}
+
+__attribute__((section("xdp/badflags"), used))
+int xdp_bad(void *ctx) {
+    (void)ctx;
+    __u32 sum = 0;
+    return (int)bpf_loop(4, cb, &sum, 1);
 }
 ```
 

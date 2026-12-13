@@ -71,6 +71,7 @@ fuzz_target!(|data: &[u8]| {
         writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
     let _ = ebpf_verifier::verify_with_config(&insns, &cfg, &config);
 });

@@ -94,6 +94,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   reject cross-member entry) with verify/run/mismatch pins.
 - Fixtures: add clang-built `subprog_call.o` and `subprog_recursive.o` with
   link, verify/run, recursion, and CLI optimization pins.
+- `ebpf-elf`: link function-address relocs (`R_BPF_64_64` on `ld_imm64`
+  slots naming `.text`) to decoded entry indices, threading the targets
+  as `DecodedProgram.func_entries` for loop-callback shapes.
+- `ebpf-verifier`: `bpf_loop` (func 181) transfer with the new
+  `InvalidBpfLoop` rejection (nonzero flags, unbounded or over-cap trip
+  count, unlinked callback target, non-stack ctx); the callback verifies
+  in the caller frame (inherited stack initialization, callee-saved
+  `r6`-`r9` check) and the trip count composes into the bound tables.
+- `ebpf-vm`: execute `bpf_loop` through a `LoopState` machine on the
+  shared frame (per-iteration index/ctx reset, break-on-nonzero with the
+  count including the breaker, `-22`/`-7` for flags/over-cap failures);
+  `bpf_tail_call` abandons pending loops on the jump.
+- CLI: fixture `loop.o` (clang-built accept exit 6, flags-reject exit
+  -22) with disasm, verify, and run pins.
 
 ### Changed
 

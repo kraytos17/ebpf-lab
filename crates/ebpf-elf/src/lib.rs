@@ -687,18 +687,24 @@ impl ElfProgram {
     ///     writable_data_sections: Vec::new(),
     /// };
     /// let mut calls = Vec::new();
-    /// prog.resolve_call_relocs(&mut calls).unwrap();
+    /// let mut func_entries = Vec::new();
+    /// prog.resolve_call_relocs(&mut calls, &mut func_entries).unwrap();
     /// assert_eq!(calls, vec![0]);
     /// // The callee lands at decoded index 2, patched absolute.
     /// assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
     /// assert_eq!(prog.bytes.len(), 24);
     /// ```
     #[allow(clippy::too_many_lines)]
-    pub fn resolve_call_relocs(&mut self, calls: &mut Vec<usize>) -> Result<(), ElfError> {
+    pub fn resolve_call_relocs(
+        &mut self,
+        calls: &mut Vec<usize>,
+        func_entries: &mut Vec<usize>,
+    ) -> Result<(), ElfError> {
         // Linking is a cold path. Stage bytes so any malformed relocation
         // leaves the caller's object and out-param unchanged.
         let original_bytes = self.bytes.clone();
         let calls_len = calls.len();
+        let funcs_len = func_entries.len();
         let caller_len = self.bytes.len();
         let result = (|| {
             #[allow(clippy::cast_possible_truncation)]
@@ -718,7 +724,9 @@ impl ElfProgram {
             // If any subprogram call exists, append every `.text*` section
             // in object order. Unrelocated calls inside `.text` use section-
             // local relative slot offsets, so omitting an unreferenced
-            // section would shift later caller/target positions.
+            // section would shift later caller/target positions. A
+            // function-address reloc (bpf_loop-style callback) needs the
+            // same append even with no direct call in sight.
             let has_calls = contains_subprogram_call(&self.bytes)
                 || self
                     .text_sections
@@ -729,6 +737,9 @@ impl ElfProgram {
                         .ok()
                         .and_then(|offset| self.bytes.get(offset))
                         .is_some_and(|opcode| *opcode == ebpf_isa::opcode::JMP_CALL)
+                })
+                || self.relocations.iter().any(|reloc| {
+                    reloc.symbol.as_ref().is_some_and(|symbol| is_text_section(symbol))
                 });
             let mut base_of: Vec<(String, usize)> = Vec::new();
             if has_calls {
@@ -821,6 +832,91 @@ impl ElfProgram {
                         symbol: None,
                     });
                 };
+                // Function-address reloc (bpf_loop-style callbacks): the
+                // ld_imm64 slot names a text section (never a call slot,
+                // so `is_call` is false here); resolve to the linked
+                // decoded index like a call target, and record the entry.
+                let is_ldimm =
+                    self.bytes.get(first).is_some_and(|op| *op == ebpf_isa::opcode::LD_IMM_DW);
+                let names_text = is_text_section(symbol);
+                if !is_call && is_ldimm && names_text {
+                    // Wide slot: the second half must exist for the high
+                    // immediate.
+                    if first + 2 * ebpf_isa::RawInsn::SIZE > self.bytes.len() {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    }
+                    let Some(base) =
+                        base_of.iter().find(|(name, _)| name == symbol).map(|(_, base)| *base)
+                    else {
+                        return Err(ElfError::UnsupportedReloc {
+                            offset: reloc.offset,
+                            r_type: reloc.r_type,
+                            symbol: Some(symbol.clone()),
+                        });
+                    };
+                    // The in-place low half holds the section offset
+                    // (`st_value` folded by `link_symbol`).
+                    let mut imm = [0u8; 8];
+                    imm[..4].copy_from_slice(&self.bytes[first + 4..first + 8]);
+                    let addend = i64::from_le_bytes(imm);
+                    let Ok(addend) = usize::try_from(addend) else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    let Some(target_byte) = base.checked_add(addend) else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    if !target_byte.is_multiple_of(ebpf_isa::RawInsn::SIZE) {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    }
+                    let Some(target_slot) = target_byte.checked_div(ebpf_isa::RawInsn::SIZE) else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    let Some(&target) = slot_head
+                        .get(target_slot)
+                        .filter(|head| **head)
+                        .and_then(|_| slot_pc.get(target_slot))
+                    else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    let Ok(target) = u64::try_from(target) else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    let le = target.to_le_bytes();
+                    self.bytes[first + 4..first + 8].copy_from_slice(&le[..4]);
+                    let high = first + ebpf_isa::RawInsn::SIZE;
+                    self.bytes[high + 4..high + 8].copy_from_slice(&le[4..]);
+                    let Ok(entry) = usize::try_from(target) else {
+                        return Err(ElfError::RelocOutOfBounds {
+                            offset: reloc.offset,
+                            len: self.bytes.len(),
+                        });
+                    };
+                    if !func_entries.contains(&entry) {
+                        func_entries.push(entry);
+                    }
+                    continue;
+                }
                 if !is_call || !is_call_shape {
                     return Err(ElfError::UnsupportedReloc {
                         offset: reloc.offset,
@@ -996,6 +1092,7 @@ impl ElfProgram {
         if result.is_err() {
             self.bytes = original_bytes;
             calls.truncate(calls_len);
+            func_entries.truncate(funcs_len);
         }
         result
     }
@@ -1041,18 +1138,20 @@ impl ElfProgram {
     ///     text_sections: Vec::new(),
     ///     writable_data_sections: Vec::new(),
     /// };
-    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new()).unwrap();
+    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new(), &mut Vec::new()).unwrap();
     /// ```
     pub fn resolve_all_relocs(
         &mut self,
         map_fds: &std::collections::HashMap<String, i32>,
         data: &std::collections::HashMap<String, (i64, usize)>,
         calls: &mut Vec<usize>,
+        func_entries: &mut Vec<usize>,
     ) -> Result<(), ElfError> {
         for reloc in &self.relocations {
             if let Some(symbol) = reloc.symbol.as_ref()
-                && map_fds.contains_key(symbol)
-                && data.contains_key(symbol)
+                && (map_fds.contains_key(symbol) && data.contains_key(symbol)
+                    || (is_text_section(symbol)
+                        && (map_fds.contains_key(symbol) || data.contains_key(symbol))))
             {
                 return Err(ElfError::UnsupportedReloc {
                     offset: reloc.offset,
@@ -1063,10 +1162,13 @@ impl ElfProgram {
         }
 
         let calls_len = calls.len();
+        let funcs_len = func_entries.len();
         let all = std::mem::take(&mut self.relocations);
         let saved = all.clone();
         let (call_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
             all.into_iter().partition(|reloc| is_call_reloc(&self.bytes, reloc, map_fds, data));
+        let (func_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
+            rest.into_iter().partition(|reloc| is_func_reloc(&self.bytes, reloc, map_fds, data));
         let (map_rs, data_rs): (Vec<Relocation>, Vec<Relocation>) = rest
             .into_iter()
             .partition(|reloc| !reloc.symbol.as_ref().is_some_and(|s| data.contains_key(s)));
@@ -1079,8 +1181,8 @@ impl ElfProgram {
                 self.resolve_data_relocs(data)
             })
             .and_then(|()| {
-                self.relocations = call_rs;
-                self.resolve_call_relocs(calls)
+                self.relocations = [call_rs, func_rs].concat();
+                self.resolve_call_relocs(calls, func_entries)
             });
         // Restore the parsed list whatever happened: callers that print
         // relocations (and any retry) see the file, not the partition.
@@ -1088,6 +1190,7 @@ impl ElfProgram {
         self.relocations = saved;
         if outcome.is_err() {
             calls.truncate(calls_len);
+            func_entries.truncate(funcs_len);
         }
         outcome
     }
@@ -1125,6 +1228,35 @@ fn is_call_reloc(
             .ok()
             .and_then(|off| bytes.get(off..off + 2))
             .is_some_and(|slot| slot[0] == ebpf_isa::opcode::JMP_CALL && slot[1] >> 4 == 1)
+}
+
+/// A relocation takes the function-address path when it targets a wide
+/// `ld_imm64` slot and names a text section (post-fold section name;
+/// function symbols fold to their section the same way data symbols
+/// do), and names neither map nor data table — mirrors `is_call_reloc`,
+/// except the value resolves to a linked decoded index, not an fd.
+fn is_func_reloc(
+    bytes: &[u8],
+    reloc: &Relocation,
+    map_fds: &std::collections::HashMap<String, i32>,
+    data: &std::collections::HashMap<String, (i64, usize)>,
+) -> bool {
+    #[allow(clippy::cast_possible_truncation)]
+    const SLOT_SIZE: u64 = ebpf_isa::RawInsn::SIZE as u64;
+    if !reloc.offset.is_multiple_of(SLOT_SIZE) {
+        return false;
+    }
+
+    let named_in_tables = reloc
+        .symbol
+        .as_ref()
+        .is_some_and(|symbol| map_fds.contains_key(symbol) || data.contains_key(symbol));
+    !named_in_tables
+        && reloc.symbol.as_ref().is_some_and(|symbol| is_text_section(symbol))
+        && usize::try_from(reloc.offset)
+            .ok()
+            .and_then(|off| bytes.get(off..off + 2))
+            .is_some_and(|slot| slot[0] == ebpf_isa::opcode::LD_IMM_DW)
 }
 
 /// ELF loading errors.
@@ -1993,7 +2125,7 @@ mod tests {
         let data =
             std::collections::HashMap::from([(".rodata".to_string(), (0x5_0000i64, 20usize))]);
         let mut calls = Vec::new();
-        prog.resolve_all_relocs(&fds(), &data, &mut calls).unwrap();
+        prog.resolve_all_relocs(&fds(), &data, &mut calls, &mut Vec::new()).unwrap();
         assert_eq!(&prog.bytes[4..8], &[1, 0, 0, 0]);
         assert_eq!(calls, []);
         assert_eq!(&prog.bytes[20..24], &[0x04, 0x00, 0x05, 0x00]);
@@ -2009,7 +2141,7 @@ mod tests {
         let data = std::collections::HashMap::from([("both".to_string(), (0x5_0000i64, 20usize))]);
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&maps, &data, &mut calls).unwrap_err(),
+            prog.resolve_all_relocs(&maps, &data, &mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_64),
@@ -2092,7 +2224,7 @@ mod tests {
             writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
-        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls).unwrap();
+        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut Vec::new()).unwrap();
         assert_eq!(calls, vec![0]);
         // The callee appends at decoded index 2, patched absolute
         // (the `0x01` placeholder immediate is overwritten, not added to).
@@ -2109,7 +2241,7 @@ mod tests {
         // through the unit helper for the matrix below to reuse.
         let mut prog = call_prog(0, Some(".text"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
-        prog.resolve_call_relocs(&mut calls).unwrap();
+        prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap();
         assert_eq!(calls, vec![0]);
         assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
         assert_eq!(prog.bytes.len(), 24);
@@ -2130,7 +2262,7 @@ mod tests {
             writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
-        prog.resolve_call_relocs(&mut calls).unwrap();
+        prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap();
         assert_eq!(calls, vec![0]);
         assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
 
@@ -2160,7 +2292,7 @@ mod tests {
             writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
-        prog.resolve_call_relocs(&mut calls).unwrap();
+        prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap();
         assert_eq!(calls, vec![1]);
         assert_eq!(&prog.bytes[20..24], &[3, 0, 0, 0]);
     }
@@ -2173,7 +2305,7 @@ mod tests {
         let mut prog = call_prog(8, Some(".text"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 8,
                 r_type: Some(R_BPF_64_32),
@@ -2184,7 +2316,7 @@ mod tests {
         let mut prog = call_prog(0, Some(".text"), Some(R_BPF_64_64));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_64),
@@ -2195,7 +2327,7 @@ mod tests {
         let mut prog = call_prog(0, Some("nope"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_32),
@@ -2206,21 +2338,21 @@ mod tests {
         let mut prog = call_prog(0, None, Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedReloc { offset: 0, r_type: Some(R_BPF_64_32), symbol: None }
         );
         // Misaligned offset.
         let mut prog = call_prog(3, Some(".text"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::RelocOutOfBounds { offset: 3, len: 16 }
         );
         // Offset past the section.
         let mut prog = call_prog(64, Some(".text"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::RelocOutOfBounds { offset: 64, len: 16 }
         );
         // Target past the image: the addend overshoots the section.
@@ -2228,7 +2360,7 @@ mod tests {
         prog.relocations[0].addend = 8;
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::RelocOutOfBounds { offset: 0, len: 24 }
         );
         // Negative addend: the target precedes the section start.
@@ -2236,7 +2368,7 @@ mod tests {
         prog.relocations[0].addend = -24;
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_call_relocs(&mut calls).unwrap_err(),
+            prog.resolve_call_relocs(&mut calls, &mut Vec::new()).unwrap_err(),
             ElfError::RelocOutOfBounds { offset: 0, len: 24 }
         );
         // A call-shaped reloc naming a map symbol still reaches the map
@@ -2244,7 +2376,8 @@ mod tests {
         let mut prog = call_prog(0, Some("my_map"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&fds(), &data_table(), &mut calls).unwrap_err(),
+            prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut Vec::new())
+                .unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_32),
@@ -2252,5 +2385,89 @@ mod tests {
             }
         );
         assert_eq!(calls, []);
+    }
+
+    /// Function-address reloc fixture: `ld_imm64` at slot 0 naming a
+    /// text section, plus one `exit`; the callee section holds one
+    /// `exit`. The loop-only shape carries no `JMP_CALL`.
+    fn func_prog(symbol: &str, text_name: &str) -> ElfProgram {
+        ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x18, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset: 0,
+                symbol: Some(symbol.into()),
+                kind: 0,
+                r_type: Some(R_BPF_64_64),
+                addend: 0,
+            }],
+            data_sections: Vec::new(),
+            core_relocations: Vec::new(),
+            text_sections: vec![DataSection {
+                name: text_name.into(),
+                bytes: vec![0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            }],
+            writable_data_sections: Vec::new(),
+        }
+    }
+
+    /// Function-address relocs resolve to the linked decoded index
+    /// (never a map fd) and record the entry; `calls` stays empty.
+    /// The loop-only shape (no `JMP_CALL` anywhere) still appends
+    /// `.text` — the reloc itself triggers the gate.
+    #[test]
+    fn resolve_func_reloc_patches_index() {
+        // Slots 0-1: wide load; slot 2: exit. The `.text` callee appends
+        // at slot 3 = decoded index 2.
+        let mut prog = func_prog(".text", ".text");
+        let mut calls = Vec::new();
+        let mut funcs = Vec::new();
+        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut funcs).unwrap();
+        assert_eq!(calls, []);
+        assert_eq!(funcs, vec![2]);
+        assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
+        assert_eq!(&prog.bytes[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn resolve_func_reloc_missing_section_errors() {
+        // The symbol names `.text.hot` but only `.text` was captured:
+        // no base to resolve against.
+        let mut prog = func_prog(".text.hot", ".text");
+        let mut calls = Vec::new();
+        let mut funcs = Vec::new();
+        assert_eq!(
+            prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut funcs).unwrap_err(),
+            ElfError::UnsupportedReloc {
+                offset: 0,
+                r_type: Some(R_BPF_64_64),
+                symbol: Some(".text.hot".into()),
+            }
+        );
+        assert_eq!(funcs, []);
+    }
+
+    #[test]
+    fn resolve_func_reloc_map_clash_errors() {
+        // A map named `.text` collides with the section name: fail
+        // closed instead of mislinking the callback as a map fd.
+        let mut prog = func_prog(".text", ".text");
+        let mut maps = fds();
+        maps.insert(".text".into(), 9);
+        let mut calls = Vec::new();
+        let mut funcs = Vec::new();
+        assert_eq!(
+            prog.resolve_all_relocs(&maps, &data_table(), &mut calls, &mut funcs).unwrap_err(),
+            ElfError::UnsupportedReloc {
+                offset: 0,
+                r_type: Some(R_BPF_64_64),
+                symbol: Some(".text".into()),
+            }
+        );
+        assert_eq!(funcs, []);
     }
 }

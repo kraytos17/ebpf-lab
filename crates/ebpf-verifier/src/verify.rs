@@ -72,6 +72,10 @@ pub struct VerifyConfig {
     /// Decoded instruction indices of linked subprogram call sites.
     /// Empty keeps every `Insn::Call` on the helper path.
     pub call_sites: Vec<usize>,
+    /// Linked static-function entry indices (bpf_loop-style callback
+    /// targets). Empty means no resolvable callbacks: every `call 181`
+    /// rejects as an invalid target.
+    pub func_entries: Vec<usize>,
 }
 
 impl Default for VerifyConfig {
@@ -84,6 +88,7 @@ impl Default for VerifyConfig {
             writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 }
@@ -93,6 +98,13 @@ impl VerifyConfig {
     #[must_use]
     pub fn with_call_sites(mut self, call_sites: Vec<usize>) -> Self {
         self.call_sites = call_sites;
+        self
+    }
+
+    /// Config with linked static-function entries installed.
+    #[must_use]
+    pub fn with_func_entries(mut self, func_entries: Vec<usize>) -> Self {
+        self.func_entries = func_entries;
         self
     }
 
@@ -107,6 +119,7 @@ impl VerifyConfig {
             writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 
@@ -121,6 +134,7 @@ impl VerifyConfig {
             writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 
@@ -135,6 +149,7 @@ impl VerifyConfig {
             writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 
@@ -150,6 +165,7 @@ impl VerifyConfig {
             writable_data_len: Some(writable_data_len),
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 
@@ -164,6 +180,7 @@ impl VerifyConfig {
             writable_data_len: None,
             max_loop_steps: Some(max_loop_steps),
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         }
     }
 }
@@ -968,6 +985,7 @@ fn verify_core(
     // transfer before the caller's runs, so every body call site
     // hits this table; a miss fails closed as `UnboundedLoop`.
     let mut costs = Vec::new();
+    let mut loop_costs = Vec::new();
     verify_from(
         insns,
         &linked_cfg,
@@ -979,6 +997,7 @@ fn verify_core(
         &entries,
         &owners,
         &mut costs,
+        &mut loop_costs,
     )
     .map(|(verified, _)| verified)
 }
@@ -1021,6 +1040,7 @@ fn verify_from(
     entries: &[usize],
     owners: &[usize],
     costs: &mut Vec<(usize, u64)>,
+    loop_costs: &mut Vec<(usize, u64)>,
 ) -> Result<(VerifiedProgram, Option<VerifierState>), VerifyError> {
     let helpers = HelperSignatureRegistry::built_in();
     // The trace's disassembly is derived here from the same `Insn` stream
@@ -1134,6 +1154,23 @@ fn verify_from(
                     entries,
                     owners,
                     costs,
+                    loop_costs,
+                )?;
+            } else if matches!(insn, Insn::Call { func: 181 }) {
+                verify_loop_call(
+                    pc,
+                    insn,
+                    &mut current,
+                    insns,
+                    cfg,
+                    config,
+                    &mut trace,
+                    &mut total_pc,
+                    collect_trace,
+                    active_entries,
+                    entries,
+                    costs,
+                    loop_costs,
                 )?;
             } else {
                 check_and_transfer(pc, insn, &mut current, helpers)?;
@@ -1230,6 +1267,7 @@ fn verify_from(
         owners,
         &config.call_sites,
         costs,
+        loop_costs,
     )?;
     if !costs.iter().any(|(entry, _)| *entry == entry_pc) {
         costs.push((entry_pc, total));
@@ -1255,6 +1293,7 @@ fn verify_subprogram_call(
     entries: &[usize],
     owners: &[usize],
     costs: &mut Vec<(usize, u64)>,
+    loop_costs: &mut Vec<(usize, u64)>,
 ) -> Result<(), VerifyError> {
     let Insn::Call { func } = insn else {
         return Err(VerifyError::CrossSubprogramJump { pc });
@@ -1303,6 +1342,7 @@ fn verify_subprogram_call(
         entries,
         owners,
         costs,
+        loop_costs,
     )?;
     if collect_trace {
         trace.extend(callee_result.trace);
@@ -1338,6 +1378,164 @@ fn verify_subprogram_call(
     }
 
     caller.regs[10] = RegType::StackPtr { offset: 0 };
+    Ok(())
+}
+
+/// Kernel cap on `bpf_loop` iterations (`1 << 23`): the bound check below
+/// multiplies the callback body cost by the trip count, so an unbounded
+/// or over-cap count cannot name a finite budget.
+const MAX_BPF_LOOP_NR: i64 = 1 << 23;
+
+/// Verifies a `bpf_loop` call: validates flags/count/target/context,
+/// verifies the callback entry with the iteration index range, and composes
+/// `nr x body` into the caller's bound via `loop_costs`.
+///
+/// Unlike [`verify_subprogram_call`], the callback runs in the caller's
+/// stack frame (same `r10`): the VM executes it without pushing a frame,
+/// so a caller-frame context pointer stays valid. Register discipline
+/// mirrors subprograms otherwise — `r0` is replaced by the loop count
+/// (never the callee's exit value, so no escaping-pointer check applies),
+/// `r1/r2/r4/r5` become `Top`, `r3` is unchanged, `r6-r9` must be
+/// preserved by the callee.
+#[allow(clippy::too_many_arguments)]
+fn verify_loop_call(
+    pc: usize,
+    insn: &Insn,
+    caller: &mut VerifierState,
+    insns: &[Insn],
+    cfg: &Cfg,
+    config: &VerifyConfig,
+    trace: &mut Vec<TraceEntry>,
+    total_pc: &mut usize,
+    collect_trace: bool,
+    active_entries: &mut Vec<usize>,
+    entries: &[usize],
+    costs: &mut Vec<(usize, u64)>,
+    loop_costs: &mut Vec<(usize, u64)>,
+) -> Result<(), VerifyError> {
+    let Insn::Call { func: 181 } = insn else {
+        return Err(VerifyError::CrossSubprogramJump { pc });
+    };
+    // Flags must be exactly zero (kernel rejects anything else).
+    match &caller.regs[4] {
+        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi && *lo == 0 => {}
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 4 }),
+        _ => return Err(VerifyError::InvalidBpfLoop { pc }),
+    }
+    // Trip count: exact or bounded range, never negative or over the
+    // kernel cap, never unbounded.
+    let (lo, hi) = match &caller.regs[1] {
+        RegType::Scalar(Range::Interval { lo, hi }) if *lo >= 0 && *hi <= MAX_BPF_LOOP_NR => {
+            (*lo, *hi)
+        }
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 1 }),
+        _ => return Err(VerifyError::InvalidBpfLoop { pc }),
+    };
+    // Callback target: an exact linked static-function entry.
+    let target = match &caller.regs[2] {
+        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => usize::try_from(*lo)
+            .ok()
+            .filter(|target| config.func_entries.contains(target))
+            .ok_or(VerifyError::InvalidBpfLoop { pc })?,
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: 2 }),
+        _ => return Err(VerifyError::InvalidBpfLoop { pc }),
+    };
+    if active_entries.contains(&target) {
+        return Err(VerifyError::RecursiveCall { pc });
+    }
+    // The callback context must be a stack pointer: the callee runs in
+    // this frame, so only frame-relative addresses stay valid.
+    ensure_stack_ptr(caller, Reg(3), pc)?;
+    // Zero iterations never invoke the callback: the count is exact 0
+    // and no body needs proving.
+    if hi == 0 {
+        caller.regs[0] = RegType::Scalar(Range::exact(0));
+        return Ok(());
+    }
+    let mut entry = VerifierState::initial_with_maps(caller.maps.to_vec());
+    // Same frame: the callback reads caller spills through ctx, so it
+    // starts from the caller's initialization (stores only set bits,
+    // never clear them, so inheriting never hides an uninit read).
+    entry.stack_init = caller.stack_init;
+    entry.packet_len = caller.packet_len;
+    entry.data_len = caller.data_len;
+    entry.writable_data_len = caller.writable_data_len;
+    entry.regs[1] = RegType::Scalar(Range::Interval { lo: 0, hi });
+    entry.regs[2] = caller.regs[3].clone();
+    for reg in [3, 4, 5, 0] {
+        entry.regs[reg] = RegType::NotInit;
+    }
+    for reg in 6..=10 {
+        entry.regs[reg] = caller.regs[reg].clone();
+    }
+    // Ownership for the callback body: recompute with the target added,
+    // mirroring how linked entries own their blocks. Callback blocks are
+    // CFG-unreachable from every linked entry (any future edge into them
+    // fails as cross-entry), so this only claims previously unowned
+    // blocks and never steals another entry's code.
+    let mut callee_entries = entries.to_vec();
+    callee_entries.push(target);
+    callee_entries.sort_unstable();
+    callee_entries.dedup();
+    let callee_owners = subprogram_owners(cfg, &callee_entries);
+    let (callee_result, exit) = verify_from(
+        insns,
+        cfg,
+        config,
+        collect_trace,
+        target,
+        Some(entry),
+        active_entries,
+        entries,
+        &callee_owners,
+        costs,
+        loop_costs,
+    )?;
+    if collect_trace {
+        trace.extend(callee_result.trace);
+    }
+
+    *total_pc = (*total_pc).saturating_add(callee_result.total_pc);
+    let Some(exit) = exit else {
+        return Err(VerifyError::UninitRegister { pc, reg: 0 });
+    };
+
+    // Callee-saved registers must survive the callback, like subprograms.
+    for reg in 6..=9 {
+        if exit.regs[reg] != caller.regs[reg] {
+            return Err(VerifyError::CalleeSavedRegisterModified {
+                pc,
+                reg: u8::try_from(reg).unwrap_or(u8::MAX),
+            });
+        }
+    }
+
+    // Compose `nr x body` into the caller's bound: the callback total
+    // landed in `costs` under its entry pc (a miss fails closed exactly
+    // like the direct-call path in `bound.rs`).
+    let Some((_, body)) = costs.iter().find(|(entry, _)| *entry == target) else {
+        return Err(VerifyError::UnboundedLoop { pc });
+    };
+    let trips = u64::try_from(hi).unwrap_or(u64::MAX);
+    loop_costs.push((pc, trips.saturating_mul(*body)));
+
+    caller.regs[0] = RegType::Scalar(Range::Interval { lo: 0, hi });
+    // Same frame, so stores persist: any byte initialized on every
+    // callback path (the exit join is must-init) is initialized after
+    // the loop — but only when it runs at least once (`lo >= 1`); a
+    // zero-trip loop proves nothing about the body.
+    if lo >= 1 {
+        for (dst, src) in caller.stack_init.iter_mut().zip(exit.stack_init.iter()) {
+            *dst |= src;
+        }
+    }
+    // r3 keeps the caller's context pointer: same frame, still valid.
+    let ctx = caller.regs[3].clone();
+    for ty in caller.regs.iter_mut().take(6).skip(1) {
+        *ty = RegType::Scalar(Range::Top);
+    }
+    caller.regs[3] = ctx;
+    // r10 is untouched: the callback ran in this frame.
     Ok(())
 }
 
@@ -2929,6 +3127,203 @@ mod tests {
             super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
             VerifyError::BadMapFd { .. }
         ));
+    }
+
+    /// `bpf_loop` with an exact trip count verifies the callback with the
+    /// index range, composes `nr x body` into `loop_costs`, and returns
+    /// the count range: `r0` is `[0, nr]`, the stack context passes
+    /// through, everything else caller-saved is clobbered.
+    #[test]
+    fn bpf_loop_verifies_exact_trip_count() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{AluOp, Operand};
+
+        // Caller at 0: `call 181`; exit at 1; callback `r0 = 1; exit`
+        // at 2-3 (exits require an initialized return value).
+        let insns = vec![
+            Insn::Call { func: 181 },
+            Insn::Exit,
+            Insn::Alu {
+                width: ebpf_isa::Width::B64,
+                op: AluOp::Mov,
+                dst: ebpf_isa::Reg(0),
+                src: Operand::Imm(1),
+            },
+            Insn::Exit,
+        ];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_func_entries(vec![3]);
+        let mut costs = Vec::new();
+        let mut loop_costs = Vec::new();
+        let mut active = Vec::new();
+        let mut trace = Vec::new();
+        let mut total_pc = 0usize;
+        let mut caller = VerifierState::initial();
+        caller.regs[1] = RegType::Scalar(Range::exact(4));
+        caller.regs[2] = RegType::Scalar(Range::exact(3));
+        caller.regs[3] = RegType::StackPtr { offset: -8 };
+        caller.regs[4] = RegType::Scalar(Range::exact(0));
+        caller.regs[6] = RegType::Scalar(Range::exact(9));
+        super::verify_loop_call(
+            0,
+            &insns[0],
+            &mut caller,
+            &insns,
+            &cfg,
+            &config,
+            &mut trace,
+            &mut total_pc,
+            false,
+            &mut active,
+            &[0, 3],
+            &mut costs,
+            &mut loop_costs,
+        )
+        .unwrap();
+        assert_eq!(caller.regs[0], RegType::Scalar(Range::Interval { lo: 0, hi: 4 }));
+        assert!(matches!(caller.regs[1], RegType::Scalar(Range::Top)));
+        assert!(matches!(caller.regs[2], RegType::Scalar(Range::Top)));
+        assert!(matches!(caller.regs[3], RegType::StackPtr { offset: -8 }));
+        assert_eq!(caller.regs[6], RegType::Scalar(Range::exact(9)));
+        assert_eq!(caller.regs[10], RegType::StackPtr { offset: 0 });
+        // Two-insn body: 4 iterations compose to 8.
+        assert_eq!(loop_costs, vec![(0usize, 8u64)]);
+        assert!(costs.iter().any(|(entry, _)| *entry == 3));
+    }
+
+    /// `bpf_loop` rejects every malformed shape with the precise variant:
+    /// bad flags, unbounded or over-cap or negative counts, unlinked or
+    /// fuzzy targets, non-stack context, and direct recursion.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bpf_loop_rejects_malformed_calls() {
+        use ebpf_isa::insn::Insn;
+
+        // (r1, r2, r3, r4, active) -> expected variant name.
+        type RejectCase<'a> = (RegType, RegType, RegType, RegType, Vec<usize>, &'a str);
+        let insns = vec![Insn::Call { func: 181 }, Insn::Exit, Insn::Exit];
+        let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+        let config = super::VerifyConfig::default().with_func_entries(vec![2]);
+        let call = &insns[0];
+        let cases: Vec<RejectCase<'_>> = vec![
+            // Nonzero flags.
+            (
+                RegType::Scalar(Range::exact(4)),
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(1)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Unbounded trip count.
+            (
+                RegType::Scalar(Range::Top),
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Over the kernel cap.
+            (
+                RegType::Scalar(Range::exact(1 << 24)),
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Negative bound.
+            (
+                RegType::Scalar(Range::Interval { lo: -3, hi: 4 }),
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Unlinked target.
+            (
+                RegType::Scalar(Range::exact(4)),
+                RegType::Scalar(Range::exact(7)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Fuzzy target.
+            (
+                RegType::Scalar(Range::exact(4)),
+                RegType::Scalar(Range::Top),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "InvalidBpfLoop",
+            ),
+            // Non-stack context.
+            (
+                RegType::Scalar(Range::exact(4)),
+                RegType::Scalar(Range::exact(2)),
+                RegType::Scalar(Range::exact(0)),
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "TypeMismatch",
+            ),
+            // Direct recursion.
+            (
+                RegType::Scalar(Range::exact(4)),
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                vec![2],
+                "RecursiveCall",
+            ),
+            // Uninitialized registers.
+            (
+                RegType::NotInit,
+                RegType::Scalar(Range::exact(2)),
+                RegType::StackPtr { offset: -8 },
+                RegType::Scalar(Range::exact(0)),
+                Vec::new(),
+                "UninitRegister",
+            ),
+        ];
+        for (r1, r2, r3, r4, active, expected) in cases {
+            let mut caller = VerifierState::initial();
+            caller.regs[1] = r1.clone();
+            caller.regs[2] = r2;
+            caller.regs[3] = r3;
+            caller.regs[4] = r4;
+            let mut costs = Vec::new();
+            let mut loop_costs = Vec::new();
+            let mut trace = Vec::new();
+            let mut total_pc = 0usize;
+            let mut active_entries = active;
+            let err = super::verify_loop_call(
+                0,
+                call,
+                &mut caller,
+                &insns,
+                &cfg,
+                &config,
+                &mut trace,
+                &mut total_pc,
+                false,
+                &mut active_entries,
+                &[0, 2],
+                &mut costs,
+                &mut loop_costs,
+            )
+            .unwrap_err();
+            let name = match err {
+                VerifyError::InvalidBpfLoop { .. } => "InvalidBpfLoop",
+                VerifyError::TypeMismatch { .. } => "TypeMismatch",
+                VerifyError::RecursiveCall { .. } => "RecursiveCall",
+                VerifyError::UninitRegister { .. } => "UninitRegister",
+                _ => "other",
+            };
+            assert_eq!(name, expected, "wrong variant for r1={r1:?}");
+        }
     }
 
     /// Registered helper ids match the kernel uapi table

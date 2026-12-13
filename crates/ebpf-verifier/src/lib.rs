@@ -142,6 +142,16 @@ pub enum VerifyError {
         /// PC of the call instruction.
         pc: usize,
     },
+    /// Malformed `bpf_loop` call: nonzero `flags`, a non-exact or
+    /// unbounded iteration count, an unlinked callback target, or a
+    /// non-stack callback context. The loop must name a statically
+    /// known trip count and entry, so anything else rejects fail-closed
+    /// rather than speculating at verification time.
+    #[error("invalid bpf_loop call at pc {pc}")]
+    InvalidBpfLoop {
+        /// PC of the call instruction.
+        pc: usize,
+    },
 
     /// Loop with no provable trip count.
     ///

@@ -275,20 +275,29 @@ struct DecodedProgram {
     insns: Vec<ebpf_isa::Insn>,
     /// Decoded indices of linked subprogram call instructions.
     call_sites: Vec<usize>,
+    /// Linked static-function entry indices (`bpf_loop` callbacks).
+    func_entries: Vec<usize>,
 }
 
 impl DecodedProgram {
     /// Decode one loaded program, keeping its metadata alongside.
-    fn decode(prog: ebpf_elf::ElfProgram, call_sites: Vec<usize>) -> anyhow::Result<Self> {
+    fn decode(
+        prog: ebpf_elf::ElfProgram,
+        call_sites: Vec<usize>,
+        func_entries: Vec<usize>,
+    ) -> anyhow::Result<Self> {
         let insns = ebpf_isa::decode_program(&prog.bytes)
             .with_context(|| format!("decoding program `{}`", prog.name))?;
-        Ok(Self { meta: prog, insns, call_sites })
+        Ok(Self { meta: prog, insns, call_sites, func_entries })
     }
 }
 
 /// Load and decode every program in `path` (ELF `.o` or flat `.bin`).
 fn load_decoded(path: &Path) -> anyhow::Result<Vec<DecodedProgram>> {
-    load_programs(path)?.into_iter().map(|prog| DecodedProgram::decode(prog, Vec::new())).collect()
+    load_programs(path)?
+        .into_iter()
+        .map(|prog| DecodedProgram::decode(prog, Vec::new(), Vec::new()))
+        .collect()
 }
 
 /// Build a `.maps` symbol-name → fd table from `--maps` descriptors.
@@ -408,8 +417,9 @@ fn load_decoded_with_maps(
         .into_iter()
         .map(|mut prog| {
             let mut call_sites = Vec::new();
+            let mut func_entries = Vec::new();
             if prog.relocations.is_empty() {
-                prog.resolve_call_relocs(&mut call_sites)
+                prog.resolve_call_relocs(&mut call_sites, &mut func_entries)
                     .with_context(|| format!("linking program `{}`", prog.name))?;
             } else {
                 let data = data_table(&prog);
@@ -422,10 +432,10 @@ fn load_decoded_with_maps(
                         prog.name
                     );
                 }
-                prog.resolve_all_relocs(&table, &data, &mut call_sites)
+                prog.resolve_all_relocs(&table, &data, &mut call_sites, &mut func_entries)
                     .with_context(|| format!("linking program `{}`", prog.name))?;
             }
-            DecodedProgram::decode(prog, call_sites)
+            DecodedProgram::decode(prog, call_sites, func_entries)
         })
         .collect()
 }
@@ -584,6 +594,7 @@ fn cmd_verify(
         writable_data_len: None,
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
     for prog in &load_decoded_with_maps(path, &descs, link.target_btf)? {
         // Staged data length rides per program (sections live on the
@@ -601,6 +612,7 @@ fn cmd_verify(
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
             call_sites,
+            func_entries: prog.func_entries.clone(),
             ..base_config.clone()
         };
 
@@ -744,6 +756,7 @@ fn cmd_xdp(
         writable_data_len: None,
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
 
     let programs = load_decoded_with_maps(path, &config.maps, link.target_btf)?;
@@ -769,6 +782,7 @@ fn cmd_xdp(
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
             call_sites: call_sites.clone(),
+            func_entries: prog.func_entries.clone(),
             ..config.clone()
         };
 

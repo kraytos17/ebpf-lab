@@ -66,15 +66,16 @@ pub fn enforce_loop_bounds(
     snapshots: &[Option<[RegType; 11]>],
     max_steps: Option<u64>,
 ) -> Result<Vec<LoopBound>, VerifyError> {
-    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, cfg.entry, None, &[], &[])
+    enforce_loop_bounds_inner(cfg, insns, snapshots, max_steps, cfg.entry, None, &[], &[], &[])
         .map(|(bounds, _)| bounds)
 }
 
 /// Enforces only the natural loops owned by one linked subprogram entry.
 ///
 /// Calls in loop bodies compose through `costs` (entry pc → invocation
-/// total); the transfer guarantees every body call site hits the map,
-/// and a miss fails closed.
+/// total); loop-helper sites compose through `loop_costs`
+/// (call pc → pre-multiplied trip total). The transfer guarantees every
+/// body call site hits its map, and a miss fails closed.
 ///
 /// # Errors
 ///
@@ -90,6 +91,7 @@ pub fn enforce_loop_bounds_for_entry(
     owners: &[usize],
     call_sites: &[usize],
     costs: &[(usize, u64)],
+    loop_costs: &[(usize, u64)],
 ) -> Result<(Vec<LoopBound>, u64), VerifyError> {
     let entry = cfg.block_at(ebpf_cfg::Pc(entry_pc));
     enforce_loop_bounds_inner(
@@ -101,6 +103,7 @@ pub fn enforce_loop_bounds_for_entry(
         Some((entry_pc, owners)),
         call_sites,
         costs,
+        loop_costs,
     )
 }
 
@@ -116,6 +119,7 @@ fn enforce_loop_bounds_inner(
     owner: Option<(usize, &[usize])>,
     call_sites: &[usize],
     costs: &[(usize, u64)],
+    loop_costs: &[(usize, u64)],
 ) -> Result<(Vec<LoopBound>, u64), VerifyError> {
     let mut calls = Vec::with_capacity(call_sites.len());
     for &site in call_sites {
@@ -124,7 +128,7 @@ fn enforce_loop_bounds_inner(
     if !ebpf_cfg::has_back_edge(cfg) {
         // No loops: no trip math, but callers still need the
         // straight-line invocation total (calls execute once each).
-        let total = invocation_total(cfg, &[], &[], &calls, costs, owner, entry)?;
+        let total = invocation_total(cfg, &[], &[], &calls, costs, loop_costs, owner, entry)?;
         return Ok((Vec::new(), total));
     }
 
@@ -148,7 +152,8 @@ fn enforce_loop_bounds_inner(
     let mut totals: Vec<Option<u128>> = vec![None; loops.len()];
     let mut out = Vec::with_capacity(loops.len());
     for i in order {
-        let total = loop_total(cfg, insns, snapshots, &loops, &totals, i, &dom, &calls, costs)?;
+        let total =
+            loop_total(cfg, insns, snapshots, &loops, &totals, i, &dom, &calls, costs, loop_costs)?;
         totals[i] = Some(u128::from(total.steps));
         if let Some(max) = max_steps
             && total.steps > max
@@ -164,7 +169,7 @@ fn enforce_loop_bounds_inner(
 
     // Deterministic diagnostics: ascending (header, latch).
     out.sort_by_key(|b| (b.header.index(), b.latch.index()));
-    let total = invocation_total(cfg, &loops, &totals, &calls, costs, owner, entry)?;
+    let total = invocation_total(cfg, &loops, &totals, &calls, costs, loop_costs, owner, entry)?;
     Ok((out, total))
 }
 
@@ -181,6 +186,7 @@ fn invocation_total(
     totals: &[Option<u128>],
     calls: &[(usize, usize)],
     costs: &[(usize, u64)],
+    loop_costs: &[(usize, u64)],
     owner: Option<(usize, &[usize])>,
     entry: NodeIndex,
 ) -> Result<u64, VerifyError> {
@@ -233,6 +239,15 @@ fn invocation_total(
                 return Err(VerifyError::UnboundedLoop { pc: site });
             };
             contrib = contrib.saturating_add(u128::from(*callee));
+        }
+        for &(site, extra) in loop_costs {
+            if cfg.block_at(ebpf_cfg::Pc(site)) != node {
+                continue;
+            }
+            // Loop-helper sites name their composed total directly
+            // (the transfer pre-multiplied trips by the callback body
+            // cost); the dispatch step is already in `block_len`.
+            contrib = contrib.saturating_add(u128::from(extra));
         }
         total = total.saturating_add(contrib);
     }
@@ -341,6 +356,7 @@ fn loop_total(
     dom: &Dominators<NodeIndex>,
     calls: &[(usize, usize)],
     costs: &[(usize, u64)],
+    loop_costs: &[(usize, u64)],
 ) -> Result<LoopBound, VerifyError> {
     let desc = &loops[index];
     let (cond_pc, traversals) = infer_traversals(cfg, insns, snapshots, desc, loops, dom)?;
@@ -371,6 +387,16 @@ fn loop_total(
                     return Err(VerifyError::UnboundedLoop { pc: site });
                 };
                 call_extra = call_extra.saturating_add(u128::from(*callee));
+            }
+            for &(site, extra) in loop_costs {
+                if cfg.block_at(ebpf_cfg::Pc(site)) != *node {
+                    continue;
+                }
+                // Loop-helper sites compose like calls (their total is
+                // pre-multiplied); inner headers skip both via the gate
+                // above, since their substituted total already carries
+                // their calls.
+                call_extra = call_extra.saturating_add(u128::from(extra));
             }
         }
         body += match inner {
@@ -949,20 +975,94 @@ mod tests {
         }
         let snapshots = snaps(&cfg, Reg(6), Range::exact(0));
         let costs = [(5usize, 2u64)];
-        let (bounds, total) =
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &costs)
-                .unwrap();
+        let (bounds, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &insns,
+            &snapshots,
+            None,
+            0,
+            &owners,
+            &[1],
+            &costs,
+            &[],
+        )
+        .unwrap();
         assert_eq!(bounds.len(), 1);
         // 4 trips × (3 body slots + 2 callee steps).
         assert_eq!((bounds[0].trips, bounds[0].steps), (4, 20));
         // Setup (1) + loop (20) + exit (1).
         assert_eq!(total, 22);
         // Callee entry alone: no loops, straight cost 2.
-        let (bounds, total) =
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 5, &owners, &[], &[])
-                .unwrap();
+        let (bounds, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &insns,
+            &snapshots,
+            None,
+            5,
+            &owners,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(matches!(bounds.as_slice(), []));
         assert_eq!(total, 2);
+    }
+
+    /// A loop-helper site composes its pre-multiplied trip total: straight
+    /// blocks add it once, loop bodies multiply it by trips (mirroring
+    /// the `calls` composition above; the transfer pre-multiplied).
+    #[test]
+    fn loop_costs_compose_straight_and_loop() {
+        // Straight: `r0 = 0; call 181; exit` with staged cost 7:
+        // 3 straight slots + 7.
+        let straight = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(0), src: Operand::Imm(0) },
+            Insn::Call { func: 181 },
+            exit(),
+        ];
+        let cfg = ebpf_cfg::build_cfg(&straight).unwrap();
+        let snapshots = snaps(&cfg, Reg(0), Range::exact(0));
+        let (_, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &straight,
+            &snapshots,
+            None,
+            0,
+            &vec![0usize; cfg.graph.node_count()],
+            &[],
+            &[],
+            &[(1usize, 7u64)],
+        )
+        .unwrap();
+        assert_eq!(total, 10);
+        // Loop: `r6 = 0; call 181; r6 += 1; jlt r6,3,back` with staged
+        // cost 8: 4 trips × (3 body slots + 8), plus setup and exit.
+        let looping = vec![
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(6), src: Operand::Imm(0) },
+            Insn::Call { func: 181 },
+            add(Reg(6), 1),
+            jlt(Reg(6), 3, -3),
+            exit(),
+        ];
+        let cfg = ebpf_cfg::build_cfg(&looping).unwrap();
+        let owners = vec![0usize; cfg.graph.node_count()];
+        let snapshots = snaps(&cfg, Reg(6), Range::exact(0));
+        let (bounds, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &looping,
+            &snapshots,
+            None,
+            0,
+            &owners,
+            &[],
+            &[],
+            &[(1usize, 8u64)],
+        )
+        .unwrap();
+        assert_eq!(bounds.len(), 1);
+        assert_eq!((bounds[0].trips, bounds[0].steps), (4, 44));
+        assert_eq!(total, 46);
     }
 
     /// A looping callee contributes its proven total per outer visit.
@@ -999,16 +1099,34 @@ mod tests {
             regs[counter.index()] = RegType::Scalar(Range::exact(0));
             snapshots[node.index()] = Some(regs);
         }
-        let (bounds, total) =
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 5, &owners, &[], &[])
-                .unwrap();
+        let (bounds, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &insns,
+            &snapshots,
+            None,
+            5,
+            &owners,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(bounds.len(), 1);
         assert_eq!((bounds[0].trips, bounds[0].steps), (3, 6));
         assert_eq!(total, 9);
         let costs = [(5usize, total)];
-        let (bounds, total) =
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &costs)
-                .unwrap();
+        let (bounds, total) = enforce_loop_bounds_for_entry(
+            &cfg,
+            &insns,
+            &snapshots,
+            None,
+            0,
+            &owners,
+            &[1],
+            &costs,
+            &[],
+        )
+        .unwrap();
         assert_eq!(bounds.len(), 1);
         // 3 trips × (3 body slots + 9 callee steps).
         assert_eq!((bounds[0].trips, bounds[0].steps), (3, 36));
@@ -1038,14 +1156,34 @@ mod tests {
         let snapshots = snaps(&cfg, Reg(6), Range::exact(0));
         // No total staged for the callee: fail at the call site.
         assert_eq!(
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[1], &[])
-                .unwrap_err(),
+            enforce_loop_bounds_for_entry(
+                &cfg,
+                &insns,
+                &snapshots,
+                None,
+                0,
+                &owners,
+                &[1],
+                &[],
+                &[]
+            )
+            .unwrap_err(),
             VerifyError::UnboundedLoop { pc: 1 }
         );
         // Not a call at all: fail at the site.
         assert_eq!(
-            enforce_loop_bounds_for_entry(&cfg, &insns, &snapshots, None, 0, &owners, &[0], &[])
-                .unwrap_err(),
+            enforce_loop_bounds_for_entry(
+                &cfg,
+                &insns,
+                &snapshots,
+                None,
+                0,
+                &owners,
+                &[0],
+                &[],
+                &[]
+            )
+            .unwrap_err(),
             VerifyError::UnboundedLoop { pc: 0 }
         );
     }

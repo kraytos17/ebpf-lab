@@ -54,6 +54,7 @@ fn prepared(
         writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
     (cfg, config)
 }

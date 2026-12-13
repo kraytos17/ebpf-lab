@@ -95,6 +95,7 @@ fn main() {
             writable_data_len: None,
             max_loop_steps: None,
             call_sites: Vec::new(),
+            func_entries: Vec::new(),
         };
 
         // Sized so a capture spans several seconds at samply's 1 ms sampling rate.
@@ -115,6 +116,7 @@ fn main() {
         writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
 
     let map_cfgacc = run_case(&map_insns, &map_config, 3_000_000);
@@ -128,6 +130,7 @@ fn main() {
         writable_data_len: None,
         max_loop_steps: None,
         call_sites: Vec::new(),
+        func_entries: Vec::new(),
     };
 
     let xdp_cfgacc = run_case(&xdp_insns, &xdp_config, 3_000_000);

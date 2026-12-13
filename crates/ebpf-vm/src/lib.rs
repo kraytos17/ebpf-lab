@@ -188,7 +188,8 @@ impl HelperRegistry {
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
     /// `bpf_redirect` = 23, `bpf_csum_diff` = 28, `bpf_l3_csum_replace`
-    /// = 10, `bpf_l4_csum_replace` = 11, `bpf_xdp_adjust_head` = 44).
+    /// = 10, `bpf_l4_csum_replace` = 11, `bpf_xdp_adjust_head` = 44,
+    /// `bpf_loop` = 181).
     /// Time and randomness are deterministic (a per-`Vm` tick and a
     /// fixed-seed xorshift), so runs are reproducible and agree across
     /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
@@ -205,6 +206,7 @@ impl HelperRegistry {
         r.insert(10, helper_l3_csum_replace);
         r.insert(11, helper_l4_csum_replace);
         r.insert(12, helper_tail_call);
+        r.insert(181, helper_bpf_loop);
         r.insert(23, helper_bpf_redirect);
         r.insert(28, helper_csum_diff);
         r.insert(44, helper_xdp_adjust_head);
@@ -353,6 +355,7 @@ fn helper_tail_call(vm: &mut Vm) -> StepResult {
     }
     let staged = vm.tail_programs[target].clone();
     vm.call_stack.clear();
+    vm.loop_states.clear();
     vm.regs[Reg::FRAME_PTR] = STACK_BASE;
     vm.insns = staged.insns;
     vm.exec = staged.exec;
@@ -360,6 +363,62 @@ fn helper_tail_call(vm: &mut Vm) -> StepResult {
     vm.memory.set_rodata(staged.rodata);
     vm.memory.set_data(staged.writable);
     vm.tail_depth += 1;
+    StepResult::Continue
+}
+
+/// `bpf_loop` (func 181): `r1` = count, `r2` = callback entry index,
+/// `r3` = ctx, `r4` = flags (must be 0).
+///
+/// Runs the callback inline on the shared frame: each pass sets
+/// `r1` to the iteration index and `r2` back to ctx. A nonzero callback
+/// return breaks early; the exit code counts invocations executed
+/// (breaker included), matching the verifier's `[0, hi]` post-state. The
+/// count is read as `u32` and capped at `1 << 23` like the kernel, so
+/// flags violations exit `-22` (`EINVAL`) and over-cap counts exit `-7`
+/// (`E2BIG`). An unresolvable target exits `0` (empty loop): the verifier
+/// rejects such shapes statically, so only unverified runs land here —
+/// fail soft, never fault. Self-recursive callbacks trip the shared
+/// [`MAX_CALL_FRAMES`] guard via [`VmError::CallDepthExceeded`].
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn helper_bpf_loop(vm: &mut Vm) -> StepResult {
+    if vm.regs[Reg(4)] != 0 {
+        vm.regs[Reg(0)] = -22;
+        vm.pc += 1;
+        return StepResult::Continue;
+    }
+    // The kernel views the count as `u32`: a negative register wraps
+    // huge here, then the cap below rejects it exactly like the verifier.
+    let nr = vm.regs[Reg(1)] as u32;
+    if nr > (1u32 << 23) {
+        vm.regs[Reg(0)] = -7;
+        vm.pc += 1;
+        return StepResult::Continue;
+    }
+    if nr == 0 {
+        vm.regs[Reg(0)] = 0;
+        vm.pc += 1;
+        return StepResult::Continue;
+    }
+    let target = usize::try_from(vm.regs[Reg(2)]).ok().filter(|&t| t < vm.exec.len());
+    let Some(target) = target else {
+        vm.regs[Reg(0)] = 0;
+        vm.pc += 1;
+        return StepResult::Continue;
+    };
+    if vm.loop_states.len() == MAX_CALL_FRAMES {
+        return StepResult::Error(VmError::CallDepthExceeded { limit: MAX_CALL_FRAMES });
+    }
+    vm.loop_states.push(LoopState {
+        target,
+        next: 0,
+        end: nr,
+        ctx: vm.regs[Reg(3)],
+        depth: vm.call_stack.len(),
+        return_pc: vm.pc + 1,
+    });
+    vm.regs[Reg(1)] = 0;
+    vm.regs[Reg(2)] = vm.regs[Reg(3)];
+    vm.pc = target;
     StepResult::Continue
 }
 
@@ -616,6 +675,7 @@ pub struct Vm {
     call_sites: Vec<usize>,
     tail_depth: usize,
     tail_programs: Vec<TailEntry>,
+    loop_states: Vec<LoopState>,
     clock: u64,
     rng: u64,
 }
@@ -641,6 +701,22 @@ struct TailEntry {
     writable: Vec<u8>,
 }
 
+/// One in-flight `bpf_loop` invocation: the callback entry, the next
+/// iteration index to run, the trip count, the ctx word restored into
+/// `r2` each pass, the call-stack depth at entry (distinguishing a
+/// callback `exit` from a nested subprogram return), and where the
+/// finished loop resumes. The callback shares the caller frame — no
+/// `call_stack` entry is pushed — so `depth` is the only exit routing.
+#[derive(Debug, Clone, Copy)]
+struct LoopState {
+    target: usize,
+    next: u32,
+    end: u32,
+    ctx: i64,
+    depth: usize,
+    return_pc: usize,
+}
+
 impl Vm {
     /// New machine over `insns`: registers zeroed, `r10 = STACK_BASE`.
     ///
@@ -663,6 +739,7 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            loop_states: Vec::new(),
             clock: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -694,6 +771,7 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            loop_states: Vec::new(),
             clock: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -721,6 +799,7 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            loop_states: Vec::new(),
             clock: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -744,6 +823,7 @@ impl Vm {
             call_sites: Vec::new(),
             tail_depth: 0,
             tail_programs: Vec::new(),
+            loop_states: Vec::new(),
             clock: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -1050,7 +1130,26 @@ impl Vm {
                 StepResult::Continue
             }
             ExecInsn::Exit => {
-                if let Some(return_pc) = self.call_stack.pop() {
+                if let Some(state) =
+                    self.loop_states.last().filter(|s| s.depth == self.call_stack.len())
+                {
+                    // Callback exit (nested subprogram returns run deeper
+                    // and take the normal path below): break on any nonzero
+                    // return, else run the next index or finish with the count.
+                    let state = *state;
+                    self.loop_states.pop();
+                    if self.regs[Reg(0)] != 0 || state.next + 1 == state.end {
+                        self.regs[Reg(0)] = i64::from(state.next) + 1;
+                        self.pc = state.return_pc;
+                    } else {
+                        let next = state.next + 1;
+                        self.loop_states.push(LoopState { next, ..state });
+                        self.regs[Reg(1)] = i64::from(next);
+                        self.regs[Reg(2)] = state.ctx;
+                        self.pc = state.target;
+                    }
+                    StepResult::Continue
+                } else if let Some(return_pc) = self.call_stack.pop() {
                     if let Some(frame_pointer) = self.memory.pop_stack_frame() {
                         self.regs[Reg(10)] = frame_pointer;
                     }
@@ -1414,6 +1513,75 @@ mod tests {
         let entry = tail_prog(&caller);
         vm.install_tail_programs(vec![entry]);
         assert_eq!(vm.run(10_000), Err(VmError::TailCallDepthExceeded { limit: MAX_TAIL_CALLS }));
+    }
+
+    /// Caller shape: `r1` = count, `r2` = callback index, `r3` = ctx,
+    /// `r4` = flags, `call 181`. The callback lands at index 6.
+    fn loop_caller(nr: i32, target: i32, flags: i32) -> Vec<[u8; 8]> {
+        vec![
+            w(0xb7, 1, 0, 0, nr),
+            w(0xb7, 2, 0, 0, target),
+            w(0xb7, 3, 0, 0, 0),
+            w(0xb7, 4, 0, 0, flags),
+            w(0x85, 0, 0, 0, 181),
+            w(0x95, 0, 0, 0, 0),
+        ]
+    }
+
+    fn run_loop(caller: Vec<[u8; 8]>, callback: Vec<[u8; 8]>) -> RunOutcome {
+        let words: Vec<[u8; 8]> = caller.into_iter().chain(callback).collect();
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        Vm::new_with_builtins(insns).run(10_000)
+    }
+
+    #[test]
+    fn loop_counts_breaking_invocation() {
+        // Callback returns the index: iterations 0,1 run, 1 breaks, count is 2.
+        let callback = vec![w(0xbf, 0, 1, 0, 0), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_loop(loop_caller(3, 6, 0), callback), Ok(2));
+    }
+
+    #[test]
+    fn loop_immediate_break_counts_one() {
+        let callback = vec![w(0xb7, 0, 0, 0, 1), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_loop(loop_caller(3, 6, 0), callback), Ok(1));
+    }
+
+    #[test]
+    fn loop_nonzero_flags_exits_einval() {
+        let callback = vec![w(0xb7, 0, 0, 0, 0), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_loop(loop_caller(3, 6, 1), callback), Ok(-22));
+    }
+
+    #[test]
+    fn loop_over_cap_exits_e2big() {
+        let callback = vec![w(0xb7, 0, 0, 0, 0), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_loop(loop_caller((1 << 23) + 1, 6, 0), callback), Ok(-7));
+    }
+
+    #[test]
+    fn loop_unresolvable_target_exits_zero() {
+        let callback = vec![w(0xb7, 0, 0, 0, 0), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_loop(loop_caller(3, 99, 0), callback), Ok(0));
+    }
+
+    #[test]
+    fn loop_self_recursion_errors_depth() {
+        // Target 0 re-enters the caller: each pass pushes loop state,
+        // the 9th trips the shared frame guard instead of hanging.
+        let caller = [
+            w(0xb7, 1, 0, 0, 100),
+            w(0xb7, 2, 0, 0, 0),
+            w(0xb7, 3, 0, 0, 0),
+            w(0xb7, 4, 0, 0, 0),
+            w(0x85, 0, 0, 0, 181),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = caller.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        assert_eq!(vm.run(10_000), Err(VmError::CallDepthExceeded { limit: MAX_CALL_FRAMES }));
     }
 
     #[test]
