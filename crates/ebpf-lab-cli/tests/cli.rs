@@ -164,6 +164,18 @@ fn disasm_verify_run_xdp_redirect() {
 }
 
 #[test]
+fn verify_and_run_csum_diff() {
+    // Same 2-byte stack buffer on both sides with seed 5: the sums
+    // cancel, exit pins the seed.
+    let out = run_ok(&["disasm", &fixture("csum_diff.bin").to_string_lossy()]);
+    assert!(out.contains("call 28"), "out: {out}");
+    let out = run_ok(&["verify", &fixture("csum_diff.bin").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("csum_diff.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 5"), "out: {out}");
+}
+
+#[test]
 fn run_reports_exit_code() {
     let out = run_ok(&["run", &fixture("arith.bin").to_string_lossy()]);
     assert!(out.contains("exit: 30"), "out: {out}");

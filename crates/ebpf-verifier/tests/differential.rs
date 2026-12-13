@@ -362,6 +362,10 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
         // Redirect ignores its arguments and returns the disposition —
         // MemError-freedom holds on every path through it.
         1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 23 }),
+        // Csum diff reads two buffers and a seed: buffer regs from the
+        // small universe mostly reject, and accepts execute through the
+        // same `load_bytes` checks the transfer mirrors.
+        1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 28 }),
         1 => (arb_reg(), arb_mem_base(), arb_stack_off())
             .prop_map(|(dst, base, off)| Raw { op: 0x79, dst, src: base, off, imm: 0 }),
         // Narrow loads/stores + immediate stores: width and alignment

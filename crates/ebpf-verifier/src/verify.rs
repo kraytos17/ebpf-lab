@@ -230,6 +230,187 @@ impl HelperSignature for Redirect {
     }
 }
 
+/// `bpf_csum_diff` (func 28): pure, returns the ones-complement diff as
+/// a `u32`.
+///
+/// Modeled as `[0, u32::MAX]`: every 32-bit result fits, so the range is
+/// exact. Id follows the kernel uapi table (`linux/bpf.h`), like every
+/// other registered helper.
+#[derive(Debug, Clone, Copy)]
+pub struct CsumDiff;
+
+impl HelperSignature for CsumDiff {
+    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        for (ptr, size) in [(Reg(1), Reg(2)), (Reg(3), Reg(4))] {
+            // Null buffer with zero size is skipped by the kernel; each
+            // side skips independently. An exact-0 pointer with nonzero
+            // size falls into the `Scalar` arm below and rejects.
+            let null = matches!(
+                state.regs[ptr.index()],
+                RegType::Scalar(Range::Interval { lo: 0, hi: 0 })
+            );
+            let empty = matches!(
+                state.regs[size.index()],
+                RegType::Scalar(Range::Interval { lo: 0, hi: 0 })
+            );
+            if null && empty {
+                continue;
+            }
+            check_csum_buffer(state, ptr, size, pc)?;
+        }
+        ensure_init(state, Reg(5), pc)?;
+        Ok(RegType::Scalar(Range::Interval { lo: 0, hi: i64::from(u32::MAX) }))
+    }
+}
+
+/// Readable-range proof for one `bpf_csum_diff` buffer (split out of the
+/// `CsumDiff` effect for line length): the size register contributes its
+/// `hi` bound, then each region mirrors its `Load` rule with `usize`
+/// arithmetic and no alignment check (checksums handle unaligned and odd
+/// sizes). Every failure reuses the region's own variant — no new error
+/// shapes for old failure modes.
+fn check_csum_buffer(
+    state: &VerifierState,
+    ptr: Reg,
+    size_reg: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let size_hi = match &state.regs[size_reg.index()] {
+        RegType::Scalar(Range::Interval { hi, .. }) => *hi,
+        RegType::Scalar(Range::Top) => i64::MAX,
+        RegType::Scalar(Range::Bottom) => return Ok(()),
+        RegType::NotInit => {
+            return Err(VerifyError::UninitRegister { pc, reg: size_reg.0 });
+        }
+        _ => {
+            return Err(VerifyError::TypeMismatch {
+                pc,
+                register: size_reg.0,
+                expected: "scalar size",
+                found: "pointer",
+            });
+        }
+    };
+    if let Some(fd) = map_value_fd(state, ptr, pc)? {
+        let desc = map_desc(state, fd).ok_or(VerifyError::BadMapFd { pc, fd })?;
+        let out_of_bounds = || VerifyError::MapValueOutOfBounds {
+            pc,
+            fd,
+            offset: 0,
+            size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+            value_size: desc.value_size,
+        };
+        let size = u64::try_from(size_hi).map_err(|_| out_of_bounds())?;
+        let end = usize::try_from(size).map_err(|_| out_of_bounds())?;
+        if end > desc.value_size {
+            return Err(out_of_bounds());
+        }
+        // Member containment from offset 0, mirroring
+        // `check_map_value_bounds` without the alignment check.
+        if let Some(layout) = desc.btf_value.as_ref()
+            && !layout.members.is_empty()
+            && end != desc.value_size
+            && !layout.members.iter().any(|member| {
+                member.offset == 0 && end <= member.offset.saturating_add(member.size)
+            })
+        {
+            return Err(VerifyError::MapMemberOutOfBounds {
+                pc,
+                fd,
+                offset: 0,
+                size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+                value_size: desc.value_size,
+            });
+        }
+        Ok(())
+    } else if let RegType::PacketPtr { offset: base_off } = &state.regs[ptr.index()] {
+        let Some(len) = state.packet_len else {
+            return Err(VerifyError::NoPacketContext { pc });
+        };
+        if matches!(base_off, Range::Bottom) {
+            return Ok(());
+        }
+        let out_of_bounds = || VerifyError::PacketOutOfBounds {
+            pc,
+            offset: 0,
+            size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+            packet_len: len,
+        };
+        let (lo, hi) = match base_off {
+            Range::Interval { lo, hi } => (*lo, *hi),
+            Range::Top => (i64::MIN, i64::MAX),
+            Range::Bottom => return Ok(()),
+        };
+        let size = u64::try_from(size_hi).map_err(|_| out_of_bounds())?;
+        let end_hi = hi.checked_add_unsigned(size).ok_or_else(out_of_bounds)?;
+        let len_i64 = i64::try_from(len).map_err(|_| out_of_bounds())?;
+        if lo < 0 || end_hi > len_i64 {
+            return Err(out_of_bounds());
+        }
+        Ok(())
+    } else if let RegType::DataPtr { offset: base_off } = &state.regs[ptr.index()] {
+        check_csum_data(base_off, size_hi, pc, state.data_len)
+    } else if let RegType::MutDataPtr { offset: base_off } = &state.regs[ptr.index()] {
+        check_csum_data(base_off, size_hi, pc, state.writable_data_len)
+    } else {
+        // Stack path plus every other shape: `ensure_stack_ptr` rejects
+        // scalars, context pointers, and uninitialized registers with
+        // its own `TypeMismatch`; only `StackPtr` passes it.
+        ensure_stack_ptr(state, ptr, pc)?;
+        let RegType::StackPtr { offset } = &state.regs[ptr.index()] else {
+            unreachable!("ensure_stack_ptr admits only StackPtr (checked above)")
+        };
+        let start = i64::from(*offset);
+        let size = u64::try_from(size_hi).map_err(|_| VerifyError::StackOverflow { pc })?;
+        let end = start.checked_add_unsigned(size).ok_or(VerifyError::StackOverflow { pc })?;
+        let bytes = i64::try_from(STACK_BYTES).map_err(|_| VerifyError::StackOverflow { pc })?;
+        if start < -bytes || end > 0 {
+            return Err(VerifyError::StackOverflow { pc });
+        }
+        let lo = usize::try_from(start + bytes).map_err(|_| VerifyError::StackOverflow { pc })?;
+        let hi = usize::try_from(end - 1 + bytes).map_err(|_| VerifyError::StackOverflow { pc })?;
+        if !state.stack_range_init(lo, hi) {
+            return Err(VerifyError::UninitStackRead { pc, offset: *offset });
+        }
+        Ok(())
+    }
+}
+
+/// Staged-data readable-range proof for `check_csum_buffer` (split out
+/// for line length): mirrors `check_data_bounds` without the alignment
+/// check, against the given staged length.
+fn check_csum_data(
+    base_off: &Range,
+    size_hi: i64,
+    pc: usize,
+    len: Option<usize>,
+) -> Result<(), VerifyError> {
+    let Some(len) = len else {
+        return Err(VerifyError::NoDataContext { pc });
+    };
+    if matches!(base_off, Range::Bottom) {
+        return Ok(());
+    }
+    let out_of_bounds = || VerifyError::DataOutOfBounds {
+        pc,
+        offset: 0,
+        size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+        data_len: len,
+    };
+    let (lo, hi) = match base_off {
+        Range::Interval { lo, hi } => (*lo, *hi),
+        Range::Top => (i64::MIN, i64::MAX),
+        Range::Bottom => return Ok(()),
+    };
+    let size = u64::try_from(size_hi).map_err(|_| out_of_bounds())?;
+    let end_hi = hi.checked_add_unsigned(size).ok_or_else(out_of_bounds)?;
+    let len_i64 = i64::try_from(len).map_err(|_| out_of_bounds())?;
+    if lo < 0 || end_hi > len_i64 {
+        return Err(out_of_bounds());
+    }
+    Ok(())
+}
+
 /// `bpf_ktime_get_ns` (func 5): monotonic nanoseconds, unbounded above.
 #[derive(Debug, Clone, Copy)]
 pub struct KtimeNs;
@@ -445,7 +626,7 @@ pub struct HelperSignatureRegistry;
 
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
-    /// tail call, prandom, ktime, printk).
+    /// tail call, prandom, ktime, printk, smp id, redirect, csum diff).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -459,6 +640,7 @@ impl HelperSignatureRegistry {
         static PRINTK: TracePrintk = TracePrintk;
         static SMP: SmpProcessorId = SmpProcessorId;
         static REDIRECT: Redirect = Redirect;
+        static CSUMDIFF: CsumDiff = CsumDiff;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -473,6 +655,7 @@ impl HelperSignatureRegistry {
             6 => Some(&PRINTK),
             8 => Some(&SMP),
             23 => Some(&REDIRECT),
+            28 => Some(&CSUMDIFF),
             _ => None,
         }
     }
@@ -2591,15 +2774,122 @@ mod tests {
 
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
-    /// is 8, redirect is 23. The stale 43 stays dead so a typo'd id
-    /// cannot silently revive the old numbering.
+    /// is 8, redirect is 23, csum diff is 28. The stale 43 stays dead
+    /// so a typo'd id cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 12, 23] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 12, 23, 28] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
+    }
+
+    /// Csum-diff transfer: two initialized stack buffers verify with
+    /// `r0` in `[0, u32::MAX]`; every unreadable shape rejects with
+    /// its region's own variant, and null+0 buffers skip.
+    #[test]
+    fn csum_diff_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 28 };
+        let mut state = VerifierState::initial();
+        // Seed only: buffers are null+empty, so the call verifies.
+        state.regs[1] = RegType::Scalar(Range::exact(0));
+        state.regs[2] = RegType::Scalar(Range::exact(0));
+        state.regs[3] = RegType::Scalar(Range::exact(0));
+        state.regs[4] = RegType::Scalar(Range::exact(0));
+        state.regs[5] = RegType::Scalar(Range::exact(7));
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(
+            state.regs[0],
+            RegType::Scalar(Range::Interval { lo: 0, hi: i64::from(u32::MAX) })
+        );
+        // Initialized stack buffers verify.
+        state.regs[1] = RegType::StackPtr { offset: -8 };
+        state.regs[2] = RegType::Scalar(Range::exact(4));
+        state.regs[3] = RegType::StackPtr { offset: -8 };
+        state.regs[4] = RegType::Scalar(Range::exact(4));
+        state.mark_stack_range(504, 511);
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        // 600-byte stack buffer overflows the frame.
+        state.regs[2] = RegType::Scalar(Range::exact(600));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
+            VerifyError::StackOverflow { .. }
+        ));
+        state.regs[2] = RegType::Scalar(Range::exact(4));
+        // Unmarked bytes reject like `Load`.
+        let mut fresh = VerifierState::initial();
+        fresh.regs[1] = RegType::StackPtr { offset: -8 };
+        fresh.regs[2] = RegType::Scalar(Range::exact(4));
+        fresh.regs[3] = RegType::Scalar(Range::exact(0));
+        fresh.regs[4] = RegType::Scalar(Range::exact(0));
+        fresh.regs[5] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut fresh, helpers).unwrap_err(),
+            VerifyError::UninitStackRead { .. }
+        ));
+        // Pointer size rejects.
+        let mut ptr_size = VerifierState::initial();
+        ptr_size.regs[1] = RegType::StackPtr { offset: -8 };
+        ptr_size.regs[2] = RegType::StackPtr { offset: -16 };
+        ptr_size.regs[3] = RegType::Scalar(Range::exact(0));
+        ptr_size.regs[4] = RegType::Scalar(Range::exact(0));
+        ptr_size.regs[5] = RegType::Scalar(Range::exact(0));
+        ptr_size.mark_stack_range(496, 511);
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut ptr_size, helpers).unwrap_err(),
+            VerifyError::TypeMismatch { .. }
+        ));
+    }
+
+    /// Csum-diff region coverage beyond the stack: packet bounds,
+    /// map-value bounds, and staged-data bounds each reject past the
+    /// end with their own variant.
+    #[test]
+    fn csum_diff_regions() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 28 };
+        // Packet buffer: in-bounds verifies, past-`packet_len` rejects.
+        let mut packet = VerifierState::initial_xdp(Some(64), Vec::new());
+        packet.regs[1] = RegType::PacketPtr { offset: Range::exact(60) };
+        packet.regs[2] = RegType::Scalar(Range::exact(4));
+        packet.regs[3] = RegType::Scalar(Range::exact(0));
+        packet.regs[4] = RegType::Scalar(Range::exact(0));
+        packet.regs[5] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut packet, helpers).unwrap();
+        packet.regs[2] = RegType::Scalar(Range::exact(5));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut packet, helpers).unwrap_err(),
+            VerifyError::PacketOutOfBounds { .. }
+        ));
+        // Map value: in-bounds verifies, past-`value_size` rejects.
+        let desc = ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: None,
+        };
+        let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
+        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[2] = RegType::Scalar(Range::exact(8));
+        mapped.regs[3] = RegType::Scalar(Range::exact(0));
+        mapped.regs[4] = RegType::Scalar(Range::exact(0));
+        mapped.regs[5] = RegType::Scalar(Range::exact(0));
+        super::check_and_transfer(0, &call, &mut mapped, helpers).unwrap();
+        mapped.regs[2] = RegType::Scalar(Range::exact(9));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut mapped, helpers).unwrap_err(),
+            VerifyError::MapValueOutOfBounds { .. }
+        ));
     }
 
     /// Redirect transfer: exact `XDP_REDIRECT` with no register

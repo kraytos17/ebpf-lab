@@ -187,10 +187,10 @@ impl HelperRegistry {
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
-    /// `bpf_redirect` = 23). Time and randomness are deterministic (a
-    /// per-`Vm` tick and a fixed-seed xorshift), so runs are
-    /// reproducible and agree across optimization. Ids follow the
-    /// kernel uapi table (`linux/bpf.h`).
+    /// `bpf_redirect` = 23, `bpf_csum_diff` = 28). Time and randomness
+    /// are deterministic (a per-`Vm` tick and a fixed-seed xorshift),
+    /// so runs are reproducible and agree across optimization. Ids
+    /// follow the kernel uapi table (`linux/bpf.h`).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -203,6 +203,7 @@ impl HelperRegistry {
         r.insert(8, helper_get_smp_processor_id);
         r.insert(12, helper_tail_call);
         r.insert(23, helper_bpf_redirect);
+        r.insert(28, helper_csum_diff);
         r
     }
 
@@ -392,6 +393,50 @@ fn helper_bpf_redirect(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = 4;
     vm.pc += 1;
     StepResult::Continue
+}
+
+/// Ones-complement word sum over big-endian 32-bit words, trailing
+/// bytes left-justified and zero-padded: kernel-inspired, but
+/// documented as not bit-identical (only the `u32` range is promised).
+fn csum_words(bytes: &[u8]) -> u32 {
+    let (words, tail) = bytes.as_chunks::<4>();
+    let mut acc = 0u32;
+    for word in words {
+        acc = acc.wrapping_add(u32::from_be_bytes(*word));
+    }
+    if !tail.is_empty() {
+        let mut pad = [0u8; 4];
+        pad[..tail.len()].copy_from_slice(tail);
+        acc = acc.wrapping_add(u32::from_be_bytes(pad));
+    }
+    acc
+}
+
+/// `bpf_csum_diff` (func 28): `r1`/`r2` and `r3`/`r4` are
+/// pointer/size buffer pairs, `r5` is the seed; returns
+/// `seed + sum(to) - sum(from)` as a `u32` (zero-extended, matching
+/// the verifier's `[0, u32::MAX]`). Sizes keep the kernel's `u32` view
+/// (`u32::try_from` with a huge fallback faults `OutOfBounds` on
+/// read, exactly like a wrapped length would).
+fn helper_csum_diff(vm: &mut Vm) -> StepResult {
+    let from_size = u32::try_from(vm.regs[Reg(2)]).unwrap_or(u32::MAX);
+    let to_size = u32::try_from(vm.regs[Reg(4)]).unwrap_or(u32::MAX);
+    let seed = u32::try_from(vm.regs[Reg(5)] & 0xFFFF_FFFF).unwrap_or(0);
+    let outcome = (|| {
+        let from =
+            vm.read_guest_bytes(vm.regs[Reg(1)], usize::try_from(from_size).unwrap_or(usize::MAX))?;
+        let to =
+            vm.read_guest_bytes(vm.regs[Reg(3)], usize::try_from(to_size).unwrap_or(usize::MAX))?;
+        Ok(i64::from(seed.wrapping_add(csum_words(&to)).wrapping_sub(csum_words(&from))))
+    })();
+    match outcome {
+        Ok(value) => {
+            vm.regs[Reg(0)] = value;
+            vm.pc += 1;
+            StepResult::Continue
+        }
+        Err(e) => StepResult::Error(e),
+    }
 }
 
 /// `bpf_get_prandom_u32` (func 7): fixed-seed xorshift64* masked to
@@ -1438,6 +1483,57 @@ mod tests {
         // and the lab has no interfaces, so every redirect succeeds.
         let prog = [w(0x85, 0, 0, 0, 23), w(0x95, 0, 0, 0, 0)];
         assert_eq!(run_builtins(&prog), Ok(4));
+    }
+
+    #[test]
+    fn csum_diff_cancels_identical_buffers() {
+        // `sth [r10-4], 0xBBAA; from = to = [r10-4, +2); seed 5`:
+        // both sums cancel, exit pins the seed.
+        let prog = [
+            w(0x6a, 10, 0, -4, 0xBBAA),
+            w(0xbf, 1, 10, 0, 0),
+            w(0x17, 1, 0, 0, 4),
+            w(0xb7, 2, 0, 0, 2),
+            w(0xbf, 3, 10, 0, 0),
+            w(0x17, 3, 0, 0, 4),
+            w(0xb7, 4, 0, 0, 2),
+            w(0xb7, 5, 0, 0, 5),
+            w(0x85, 0, 0, 0, 28),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_builtins(&prog), Ok(5));
+    }
+
+    #[test]
+    fn csum_diff_faults_on_unreadable_buffer() {
+        // Never-written stack buffer faults like `Load`.
+        let prog = [
+            w(0xb7, 1, 0, 0, 0),
+            w(0x0f, 1, 10, 0, 0),
+            w(0x17, 1, 0, 0, 8),
+            w(0xb7, 2, 0, 0, 8),
+            w(0xb7, 3, 0, 0, 0),
+            w(0xb7, 4, 0, 0, 0),
+            w(0xb7, 5, 0, 0, 0),
+            w(0x85, 0, 0, 0, 28),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert!(matches!(run_builtins(&prog), Err(VmError::Memory(_))));
+    }
+
+    #[test]
+    fn csum_diff_null_buffers_return_seed() {
+        // All-zero buffers skip: exit pins the seed untouched.
+        let prog = [
+            w(0xb7, 1, 0, 0, 0),
+            w(0xb7, 2, 0, 0, 0),
+            w(0xb7, 3, 0, 0, 0),
+            w(0xb7, 4, 0, 0, 0),
+            w(0xb7, 5, 0, 0, 7),
+            w(0x85, 0, 0, 0, 28),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_builtins(&prog), Ok(7));
     }
 
     #[test]
