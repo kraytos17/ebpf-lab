@@ -80,6 +80,18 @@ pub enum ExecInsn {
         /// Immediate value.
         imm: i32,
     },
+    /// Atomic add: read-modify-write through the same region path as
+    /// `StoreReg`, adding `src` into memory (no fetch return).
+    AtomicAdd {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Addend register.
+        src: Reg,
+    },
     /// Wide 64-bit immediate load.
     LoadImm64 {
         /// Destination register.
@@ -194,6 +206,9 @@ fn lower_one(i: usize, insn: &Insn, slots: &[u32], rev: &[usize]) -> ExecInsn {
             Operand::Reg(src) => ExecInsn::StoreReg { size, base, offset, src },
             Operand::Imm(imm) => ExecInsn::StoreImm { size, base, offset, imm },
         },
+        Insn::AtomicAdd { size, base, offset, src } => {
+            ExecInsn::AtomicAdd { size, base, offset, src }
+        }
         Insn::LoadImm64 { dst, imm } => ExecInsn::LoadImm64 { dst, imm },
         Insn::Jump { width, op, dst, src, offset } => {
             let target = match resolve(i, offset, slots, rev) {

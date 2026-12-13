@@ -371,6 +371,14 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
             .prop_map(|(base, src, off)| Raw { op: 0x63, dst: base, src, off, imm: 0 }),
         1 => (arb_mem_base(), arb_stack_off())
             .prop_map(|(base, off)| Raw { op: 0x62, dst: base, src: 0, off, imm: 42 }),
+        // Atomic adds: plain-add only (`imm 0` always decodes);
+        // offsets from `arb_stack_off` are DW-aligned, valid for
+        // both widths. Exercises the RMW transfer + VM read-modify-
+        // write agreement.
+        1 => (arb_mem_base(), arb_reg(), arb_stack_off())
+            .prop_map(|(base, src, off)| Raw { op: 0xc3, dst: base, src, off, imm: 0 }),
+        1 => (arb_mem_base(), arb_reg(), arb_stack_off())
+            .prop_map(|(base, src, off)| Raw { op: 0xdb, dst: base, src, off, imm: 0 }),
         // Wide immediates: overflow-to-`Top` in `Range` arithmetic
         // against wrapping VM arithmetic. The small-imm arms above never
         // overflow, so this path is otherwise random-test-dark.

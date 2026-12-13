@@ -231,6 +231,19 @@ pub enum SsaInsn {
         /// Value operand.
         src: SsaOperand,
     },
+    /// Atomic add. Always kept (may fault, reads and writes memory) —
+    /// DCE roots it, exactly like `Store`; the addend is a register
+    /// version, never an immediate.
+    AtomicAdd {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer version.
+        base: SsaValue,
+        /// Signed offset from base.
+        offset: i16,
+        /// Addend version.
+        src: SsaValue,
+    },
     /// Helper call over the current `r1–r5` versions (all five, even when
     /// the helper ignores some — conservative liveness). Defines a fresh
     /// `r0` only, exactly matching the lab VM (kernel caller-saved
@@ -327,7 +340,11 @@ impl SsaInsn {
             | Self::EntryParam { dst, .. }
             | Self::Phi { dst, .. } => Some(*dst),
             Self::Load { dst, .. } => *dst,
-            Self::Store { .. } | Self::Br { .. } | Self::Ja { .. } | Self::Exit { .. } => None,
+            Self::Store { .. }
+            | Self::AtomicAdd { .. }
+            | Self::Br { .. }
+            | Self::Ja { .. }
+            | Self::Exit { .. } => None,
         }
     }
 }
@@ -417,6 +434,10 @@ impl SsaProgram {
                     SsaInsn::Store { base, src, .. } => {
                         out.push((pos, *base));
                         Self::push_operand(&mut out, pos, *src);
+                    }
+                    SsaInsn::AtomicAdd { base, src, .. } => {
+                        out.push((pos, *base));
+                        out.push((pos, *src));
                     }
                     SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
                         for arg in args {

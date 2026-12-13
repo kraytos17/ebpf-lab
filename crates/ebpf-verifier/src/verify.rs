@@ -1248,6 +1248,38 @@ fn alu_transfer(
     Ok(())
 }
 
+/// Transfer for `Insn::AtomicAdd` (split out of `check_and_transfer`
+/// for line length): read-modify-write with the `Store` region
+/// discipline — the addend must be initialized (like `Store`), and the
+/// old value must be initialized (like `Load`).
+fn check_atomic_add(
+    state: &mut VerifierState,
+    size: MemSize,
+    base: Reg,
+    offset: i16,
+    src: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    ensure_init(state, src, pc)?;
+    if let Some(fd) = map_value_fd(state, base, pc)? {
+        check_map_value_bounds(state, fd, offset, size, pc)?;
+    } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
+        check_data_bounds(state, base_off, offset, size, pc, state.writable_data_len)?;
+    } else if matches!(
+        state.regs[base.index()],
+        RegType::XdpMdPtr | RegType::PacketPtr { .. } | RegType::DataPtr { .. }
+    ) {
+        return Err(store_readonly_error(state, base, offset, size, pc));
+    } else {
+        let (start, lo, hi) = check_mem_access(state, base, offset, size, pc)?;
+        if !state.stack_range_init(lo, hi) {
+            return Err(VerifyError::UninitStackRead { pc, offset: start });
+        }
+        state.mark_stack_range(lo, hi);
+    }
+    Ok(())
+}
+
 fn check_and_transfer(
     pc: usize,
     insn: &Insn,
@@ -1335,6 +1367,9 @@ fn check_and_transfer(
                 let (_, lo, hi) = check_mem_access(state, *base, *offset, *size, pc)?;
                 state.mark_stack_range(lo, hi);
             }
+        }
+        Insn::AtomicAdd { size, base, offset, src } => {
+            check_atomic_add(state, *size, *base, *offset, *src, pc)?;
         }
         Insn::Jump { op: JumpOp::Always, .. } => {
             // Unconditional: the decoder fills dummy operands that the
@@ -1829,6 +1864,9 @@ fn describe_action(insn: &Insn) -> String {
         Insn::Store { size, base, offset, src } => {
             format!("*({} *)({base} + {offset}) = {src}", size.mnemonic())
         }
+        Insn::AtomicAdd { size, base, offset, src } => {
+            format!("lock *({} *)({base} + {offset}) += {src}", size.mnemonic())
+        }
         Insn::Jump { op, dst, src, offset, .. } => {
             format!("{} {dst}, {src}, +{offset}", op.mnemonic())
         }
@@ -2277,6 +2315,61 @@ mod tests {
             super::check_and_transfer(0, &store, &mut filled, helpers).unwrap_err(),
             VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
         );
+    }
+
+    /// Atomic-add transfer: the addend must be initialized, the old
+    /// value must be initialized, and the region discipline is the
+    /// `Store` one (member bounds included).
+    #[test]
+    fn atomic_add_transfer() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Reg};
+
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 4 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let desc = ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: Some(layout),
+        };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        // In-member add verifies.
+        let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
+        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let add = Insn::AtomicAdd { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
+        super::check_and_transfer(0, &add, &mut mapped, helpers).unwrap();
+        // Cross-member add rejects with the member variant.
+        let cross = Insn::AtomicAdd { size: MemSize::W, base: Reg(1), offset: 2, src: Reg(2) };
+        assert_eq!(
+            super::check_and_transfer(0, &cross, &mut mapped, helpers).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
+        // Uninitialized addend rejects before touching memory.
+        mapped.regs[2] = RegType::NotInit;
+        assert!(matches!(
+            super::check_and_transfer(0, &add, &mut mapped, helpers).unwrap_err(),
+            VerifyError::UninitRegister { .. }
+        ));
+        // Stack add over never-written bytes rejects like `Load`.
+        let mut stack = VerifierState::initial();
+        stack.regs[1] = RegType::Scalar(Range::exact(1));
+        let stack_add =
+            Insn::AtomicAdd { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
+        assert!(matches!(
+            super::check_and_transfer(0, &stack_add, &mut stack, helpers).unwrap_err(),
+            VerifyError::UninitStackRead { .. }
+        ));
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by

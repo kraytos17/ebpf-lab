@@ -40,6 +40,13 @@ pub enum EncodeError {
         /// Decoded index of the offending instruction.
         pc: usize,
     },
+    /// Narrow (`H`/`B`) atomic widths have no wire form the decoder
+    /// accepts, so they are refused instead of guessed.
+    #[error("cannot encode atomic with narrow width at pc {pc}")]
+    InvalidAtomicWidth {
+        /// Decoded index of the offending instruction.
+        pc: usize,
+    },
 }
 
 /// Serializes a decoded program to flat little-endian bytes.
@@ -49,8 +56,8 @@ pub enum EncodeError {
 /// # Errors
 ///
 /// Returns [`EncodeError`] for values outside the decoder's image:
-/// [`EncodeError::UnknownInstruction`], [`EncodeError::InvalidJump`], or
-/// [`EncodeError::InvalidEnd`].
+/// [`EncodeError::UnknownInstruction`], [`EncodeError::InvalidJump`],
+/// [`EncodeError::InvalidEnd`], or [`EncodeError::InvalidAtomicWidth`].
 ///
 /// # Examples
 ///
@@ -174,6 +181,16 @@ fn encode_one(insn: &Insn, pc: usize, out: &mut Vec<RawInsn>) -> Result<(), Enco
                 Operand::Imm(k) => (0x02, regs_byte(base, Reg(0)), k),
             };
             out.push(RawInsn { opcode: 0x60 | (size_bits(size) << 3) | class, regs, offset, imm });
+        }
+        Insn::AtomicAdd { size, base, offset, src } => {
+            // Mirror `decode_one`: `W` is `0xC3`, `Dw` is `0xDB`;
+            // the operation immediate is always plain-add zero.
+            let opcode = match size {
+                MemSize::W => 0xC3,
+                MemSize::Dw => 0xDB,
+                MemSize::H | MemSize::B => return Err(EncodeError::InvalidAtomicWidth { pc }),
+            };
+            out.push(RawInsn { opcode, regs: regs_byte(base, src), offset, imm: 0 });
         }
         Insn::LoadImm64 { dst, imm } => {
             // Mirror `decode_one`: low half here, high half next slot.
@@ -321,6 +338,15 @@ mod tests {
             }]),
             Err(EncodeError::InvalidEnd { pc: 0 })
         );
+        assert_matches!(
+            encode_program(&[Insn::AtomicAdd {
+                size: MemSize::H,
+                base: Reg(10),
+                offset: -8,
+                src: Reg(2),
+            }]),
+            Err(EncodeError::InvalidAtomicWidth { pc: 0 })
+        );
     }
 
     #[test]
@@ -413,6 +439,11 @@ mod tests {
         prop_oneof![Just(MemSize::B), Just(MemSize::H), Just(MemSize::W), Just(MemSize::Dw),]
     }
 
+    /// Atomic widths the decoder accepts (`W`/`Dw` only).
+    fn arb_atomic_size() -> impl Strategy<Value = MemSize> {
+        prop_oneof![Just(MemSize::W), Just(MemSize::Dw)]
+    }
+
     /// Any single-slot instruction whose encoding is total (excludes wide
     /// loads, call/exit-nibble jumps, and `End`, which have dedicated
     /// tests above).
@@ -429,6 +460,9 @@ mod tests {
             (arb_size(), arb_reg(), any::<i16>(), any::<i32>()).prop_map(|(size, base, off, k)| {
                 Insn::Store { size, base, offset: off, src: Operand::Imm(k) }
             }),
+            (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
+                |(size, base, src, off)| { Insn::AtomicAdd { size, base, offset: off, src } }
+            ),
             (arb_width(), arb_jump_op(), arb_reg(), any::<i16>()).prop_map(
                 |(width, op, dst, off)| {
                     Insn::Jump { width, op, dst, src: Operand::Imm(0), offset: off }

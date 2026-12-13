@@ -32,7 +32,7 @@ pub mod maps;
 pub mod memory;
 pub mod xdp;
 
-use ebpf_isa::insn::{Insn, JumpOp, Reg, Width};
+use ebpf_isa::insn::{Insn, JumpOp, MemSize, Reg, Width};
 use exec::{ExecInsn, load, load_with_subprogram_calls};
 use maps::build_stores;
 use thiserror::Error;
@@ -619,6 +619,35 @@ impl Vm {
                     Err(e) => StepResult::Error(VmError::Memory(e)),
                 }
             }
+            ExecInsn::AtomicAdd { size, base, offset, src } => {
+                let addr = self.regs[base].wrapping_add(i64::from(offset));
+                // Same region routing and bounds-before-alignment
+                // priority as `StoreReg`, twice: the `load` faults
+                // first on an unreadable address, the `store` on an
+                // unwritable one. The `W` sum keeps the low 32 bits
+                // whatever the load's extension convention is.
+                let outcome = (|| {
+                    let old = self.memory.load(addr, size)?;
+                    // Double words add whole registers; words wrap the
+                    // low 32 bits like `alu32` (truncation is the ISA
+                    // semantic, and the result zero-extends).
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let sum = if size == MemSize::Dw {
+                        old.wrapping_add(self.regs[src])
+                    } else {
+                        let (old32, add32) = (old as u32, self.regs[src] as u32);
+                        i64::from(old32.wrapping_add(add32))
+                    };
+                    self.memory.store(addr, size, sum)
+                })();
+                match outcome {
+                    Ok(()) => {
+                        self.pc += 1;
+                        StepResult::Continue
+                    }
+                    Err(e) => StepResult::Error(VmError::Memory(e)),
+                }
+            }
             ExecInsn::JumpReg { width, op, dst, src, target } => {
                 if op == JumpOp::Always {
                     self.pc = target as usize;
@@ -853,6 +882,51 @@ mod tests {
     fn map_delete_missing_returns_neg1() {
         assert_eq!(run_map_call(1, &[9, 0, 0, 0], 3), Ok(-1));
         assert_eq!(run_map_call(99, &[9, 0, 0, 0], 3), Ok(-1));
+    }
+
+    #[test]
+    fn atomic_add_word_wraps() {
+        // `stw [r10-8], -1; xaddw [r10-8], r1(1)` reads back `0`.
+        let prog = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 1, 0, 0, 1),
+            w(0xc3, 10, 1, -8, 0),
+            w(0x61, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(0));
+    }
+
+    #[test]
+    fn atomic_add_dword() {
+        // `stdw [r10-16], 100; xadddw [r10-16], r1(23)` reads back `123`.
+        let prog = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 1, 0, 0, 23),
+            w(0xdb, 10, 1, -16, 0),
+            w(0x79, 0, 10, -16, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(123));
+    }
+
+    #[test]
+    fn atomic_add_fault_parity_with_store() {
+        use crate::memory::MemError;
+        // Misaligned address faults before any write, like `StoreReg`.
+        let misaligned = [
+            w(0x62, 10, 0, -8, 1),
+            w(0xb7, 1, 0, 0, 1),
+            w(0xc3, 10, 1, -7, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        // Reading never-written stack faults like `Load`.
+        let uninit = [w(0xb7, 1, 0, 0, 1), w(0xc3, 10, 1, -8, 0), w(0x95, 0, 0, 0, 0)];
+        assert!(matches!(
+            run_asm(&uninit),
+            Err(VmError::Memory(MemError::UninitializedRead { .. }))
+        ));
     }
 
     #[test]

@@ -551,6 +551,11 @@ impl<'a> Builder<'a> {
                     let src = self.operand(block, src);
                     self.bodies[block.index()].push(SsaInsn::Store { size, base, offset, src });
                 }
+                Insn::AtomicAdd { size, base, offset, src } => {
+                    let base = self.read(block, base);
+                    let src = self.read(block, src);
+                    self.bodies[block.index()].push(SsaInsn::AtomicAdd { size, base, offset, src });
+                }
                 Insn::Jump { width, op, dst, src, .. } => {
                     // Targets come from CFG edges (lowering recomputes
                     // offsets); the `unreachable!` arms mirror cfg's own
@@ -733,6 +738,10 @@ mod tests {
                 SsaInsn::Store { base, src, .. } => {
                     used.push(*base);
                     used.extend(operand_value(*src));
+                }
+                SsaInsn::AtomicAdd { base, src, .. } => {
+                    used.push(*base);
+                    used.push(*src);
                 }
                 SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => used.extend(*args),
                 SsaInsn::Phi { dst: _, inputs } => used.extend(inputs.iter().map(|&(_, v)| v)),

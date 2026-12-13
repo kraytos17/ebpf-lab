@@ -4,15 +4,15 @@
 [![fuzz](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml/badge.svg)](https://github.com/kraytos17/ebpf-lab/actions/workflows/fuzz.yml)
 [![msrv](https://img.shields.io/badge/MSRV-1.100.1-blue)](https://github.com/kraytos17/ebpf-lab)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-429-blue)](https://github.com/kraytos17/ebpf-lab)
-[![fixtures](https://img.shields.io/badge/fixtures-48-orange)](tests/fixtures/)
+[![tests](https://img.shields.io/badge/tests-437-blue)](https://github.com/kraytos17/ebpf-lab)
+[![fixtures](https://img.shields.io/badge/fixtures-49-orange)](tests/fixtures/)
 
 An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs.
 
 Implements the **decode → disassemble → CFG → VM → verify → optimize** pipeline:
 a memory model (uninitialized-stack detection, alignment enforcement, packet,
 map, and read-only/writable data regions), an XDP packet simulator (`xdp` subcommand,
-`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 36 hand-assembled fixtures plus twelve
+`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 37 hand-assembled fixtures plus twelve
 clang-built objects, three libFuzzer harnesses, property-based tests, and golden/snapshot coverage.
 
 ## Quickstart

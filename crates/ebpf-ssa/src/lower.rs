@@ -34,7 +34,7 @@
 use std::mem;
 
 use ebpf_cfg::EdgeKind;
-use ebpf_isa::insn::{AluOp, Insn, JumpOp, Operand, Reg, Width};
+use ebpf_isa::insn::{AluOp, Insn, JumpOp, MemSize, Operand, Reg, Width};
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 
@@ -376,6 +376,22 @@ impl<'p> Lower<'p> {
         self.home_of(value).ok_or(SsaError::OutOfRegisters)
     }
 
+    /// Emit one atomic add (split out of `emit_block` for line length:
+    /// both operands need home registers, unlike the `Store` inline
+    /// path which threads an immediate through).
+    fn emit_atomic_add(
+        &mut self,
+        size: MemSize,
+        base: SsaValue,
+        offset: i16,
+        src: SsaValue,
+    ) -> Result<(), SsaError> {
+        let base = self.require_home(base)?;
+        let src = self.require_home(src)?;
+        self.out.push(Insn::AtomicAdd { size, base, offset, src });
+        Ok(())
+    }
+
     /// Drive the whole lowering run, returning the instructions plus
     /// the renumbered subprogram call sites (empty for call-free
     /// programs) in output order.
@@ -634,6 +650,9 @@ impl<'p> Lower<'p> {
                         EmitOperand::Imm(k) => Operand::Imm(k),
                     };
                     self.out.push(Insn::Store { size: *size, base, offset: *offset, src });
+                }
+                SsaInsn::AtomicAdd { size, base, offset, src } => {
+                    self.emit_atomic_add(*size, *base, *offset, *src)?;
                 }
                 SsaInsn::Call { dst, func, args } => {
                     self.emit_call(*dst, *func, *args, start + k)?;
@@ -1017,6 +1036,7 @@ impl<'p> Lower<'p> {
                 // the whole lowering, so the predicate is moot there).
                 SsaInsn::Load { .. }
                 | SsaInsn::Store { .. }
+                | SsaInsn::AtomicAdd { .. }
                 | SsaInsn::Call { .. }
                 | SsaInsn::SubCall { .. }
                 | SsaInsn::Br { .. }

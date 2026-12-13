@@ -81,6 +81,22 @@ fn cfg_dot_emits_digraph() {
 }
 
 #[test]
+fn disasm_shows_atomic_add() {
+    let out = run_ok(&["disasm", &fixture("atomic_add.bin").to_string_lossy()]);
+    assert!(out.contains("lock "), "out: {out}");
+    assert!(out.contains("+= r2"), "out: {out}");
+    assert!(out.contains("+= r3"), "out: {out}");
+}
+
+#[test]
+fn verify_and_run_atomic_add() {
+    let out = run_ok(&["verify", &fixture("atomic_add.bin").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("atomic_add.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 123"), "out: {out}");
+}
+
+#[test]
 fn run_reports_exit_code() {
     let out = run_ok(&["run", &fixture("arith.bin").to_string_lossy()]);
     assert!(out.contains("exit: 30"), "out: {out}");

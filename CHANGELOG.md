@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-isa`: `Insn::AtomicAdd` for `STX` atomic mode (opcodes
+  `0xC3`/`0xDB`, plain add only); every other atomic form fails loudly
+  with the new `DecodeError::UnsupportedAtomic` instead of misdecoding
+  as a plain store. Narrow widths refuse encoding with
+  `EncodeError::InvalidAtomicWidth`.
+- `ebpf-vm`: execute atomic adds as read-modify-write through the store
+  region path (`ExecInsn::AtomicAdd`; `W` keeps the low 32 bits).
+- `ebpf-verifier`: `AtomicAdd` transfer mirroring the `Store` region
+  discipline (member bounds included) plus load-side initialization of
+  the old value; fixtures `atomic_add.bin` (exit 123) with disasm,
+  verify, and run pins.
+- `ebpf-ssa`: `SsaInsn::AtomicAdd` threaded through construction,
+  DCE roots, uses, and lowering (always kept, no definition).
 - `ebpf-verifier`: compose subprogram calls inside loops (callee
   invocation cost × caller trips, memoized per entry, fail-closed on
   missing targets); previously rejected loop-call shapes now verify,

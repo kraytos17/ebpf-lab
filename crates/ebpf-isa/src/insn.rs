@@ -648,6 +648,17 @@ pub enum Insn {
         /// Value operand.
         src: Operand,
     },
+    /// Atomic add (`STX` with atomic mode, plain add only).
+    AtomicAdd {
+        /// Access width (`W` or `Dw`; narrower atomics are rejected).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Addend register (never clobbered: no fetch form exists).
+        src: Reg,
+    },
     /// Wide 64-bit immediate load (occupies two slots).
     LoadImm64 {
         /// Destination register.
@@ -697,6 +708,9 @@ impl fmt::Display for Insn {
             Self::Store { size, base, offset, src } => {
                 write!(f, "*({size} *)({base} + {offset}) = {src}")
             }
+            Self::AtomicAdd { size, base, offset, src } => {
+                write!(f, "lock *({size} *)({base} + {offset}) += {src}")
+            }
             Self::LoadImm64 { dst, imm } => write!(f, "{dst} = {imm:#x}"),
             Self::Jump { op, dst, src, offset, .. } => match op {
                 JumpOp::Always => write!(f, "ja +{offset}"),
@@ -734,6 +748,15 @@ pub enum DecodeError {
     /// Unknown memory size bits.
     #[error("unknown memory size bits in opcode 0x{0:02x}")]
     UnknownMemSize(u8),
+    /// Atomic operation the lab does not model (fetch-returning add,
+    /// non-add ops, narrow widths, or `ST`-class atomic mode).
+    #[error("unsupported atomic operation in opcode 0x{opcode:02x} (imm {imm})")]
+    UnsupportedAtomic {
+        /// Opcode carrying atomic mode bits.
+        opcode: u8,
+        /// Atomic-operation immediate (op in the low byte, fetch flag above).
+        imm: i32,
+    },
     /// Register number out of range.
     #[error(transparent)]
     BadReg(#[from] InvalidReg),
