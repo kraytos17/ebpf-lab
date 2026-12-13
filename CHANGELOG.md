@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
 ### Added
 
 - `ebpf-vm`: `MapType::ProgArray` with array-shared storage
@@ -108,6 +110,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `bpf_tail_call` abandons pending loops on the jump.
 - CLI: fixture `loop.o` (clang-built accept exit 6, flags-reject exit
   -22) with disasm, verify, and run pins.
+- `ebpf-verifier`/`ebpf-vm`: match kernel helper numbers
+  (`bpf_get_prandom_u32` 43 → 7, stale 43 stays dead) and add
+  `bpf_get_smp_processor_id` (func 8, exact 0); fixture
+  `helper_prandom.bin` retargeted, new `helper_smp.bin` with pins.
+- `ebpf-verifier`/`ebpf-vm`: `bpf_redirect` (func 23, exact `r0` 4,
+  always succeeds); fixture `redirect.o` (exit 4) with disasm, verify,
+  run, and xdp pins.
+- `ebpf-verifier`/`ebpf-vm`: `bpf_csum_diff` (func 28, buffer checks
+  mirroring `load_bytes`); fixture `csum_diff.bin` (exit 5) with
+  disasm, verify, and run pins.
+- `ebpf-verifier`/`ebpf-vm`: `bpf_l3_csum_replace`/`bpf_l4_csum_replace`
+  (funcs 10/11); fixture `csum_replace.bin` with disasm, verify, and
+  xdp pins.
+- `ebpf-verifier`/`ebpf-vm`: `bpf_xdp_adjust_head` (func 44, resizable
+  packet, packet-pointer invalidation, `InvalidXdpAdjust`); fixture
+  `adjust_head.bin` with disasm, verify, and xdp pins.
 
 ### Changed
 
@@ -846,3 +864,4 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 [0.10.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.10.0
 [0.11.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.11.0
 [0.12.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.12.0
+[0.13.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.13.0

@@ -270,13 +270,14 @@ for the SSA pipeline end to end.
 - [x] **v0.10** — Packet/XDP simulator (Part A: `xdp` subcommand, `xdp_md` staging, `PacketPtr` verifier, 5 fixtures + 3 packets), SSA construction + optimization passes (Part B: `ebpf-ssa` crate, `optimize` subcommand, run-equivalence oracle, 4 fixtures), SSA pipeline −34% instructions (liveness bundle, DCE early-out, `ConstTable`, `BlockMeta`)
 - [x] **v0.11** — Real `.o` linking (map-fd reloc resolution, `MapDesc.name`, `inspect` reloc + BTF blocks, 2 clang-built objects) + bounded-loop contract (termination-budget pins, accepted-but-over-budget gap fixtures) + SSA miscompile fixes
 - [x] **v0.12** — Iteration-bound enforcement (proven trip counts, step-budget fit, `UnboundedLoop`/`LoopBudgetExceeded`) + data-section relocs (`.rodata`/`.data` capture, read-only data region, `DataPtr`, 2 clang-built objects) + stride-provenance fix
+- [x] **v0.13** — Linked programs grow up: tail calls, subprogram calls (+ loop composition, SSA optimize), writable `.data`/`.bss`, BTF (parse, CO-RE, member bounds), `bpf_loop`, new helpers (csum diff/replace, redirect, adjust-head), fetch/atomic adds
 - [ ] **v1.0** — Real-world compatibility (BTF, relocs, bounded loops, subprogram calls)
 
 ## Contributing
 
 1. `git clone` → `cargo build --workspace`
 2. Add fixtures to `tests/fixtures/` (see [the guide](tests/fixtures/README.md))
-3. Run `just verify` — all 375 tests + clippy + doc must be green
+3. Run `just verify` — all 491 tests + clippy + doc must be green
 4. Run `cargo insta review` after disassembler/CFG changes to accept new snapshots
 5. Run `just fuzz-smoke` before touching the decoder or verifier
 
