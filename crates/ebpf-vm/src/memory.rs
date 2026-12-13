@@ -204,6 +204,25 @@ impl PacketBuffer {
         }
         Ok(v)
     }
+
+    /// Write bytes at an absolute packet address (split out for the
+    /// `csum_replace` helpers: the only packet writers, routed around
+    /// `MemoryView::store` which still rejects `Packet`). Unaligned by
+    /// design, like the reads.
+    fn store(&mut self, addr: i64, bytes: &[u8]) -> Result<(), MemError> {
+        let off = addr.checked_sub(PACKET_BASE).and_then(|o| usize::try_from(o).ok());
+        let end = off.and_then(|o| o.checked_add(bytes.len()));
+        match (off, end) {
+            (Some(off), Some(end)) if end <= self.bytes.len() => {
+                self.bytes[off..end].copy_from_slice(bytes);
+                Ok(())
+            }
+            _ => Err(MemError::OutOfBounds {
+                addr,
+                size: u8::try_from(bytes.len()).unwrap_or(u8::MAX),
+            }),
+        }
+    }
 }
 
 impl From<Vec<u8>> for PacketBuffer {
@@ -615,6 +634,16 @@ impl MemoryView {
             return Ok(bytes);
         }
         self.load_bytes_slow(addr, len)
+    }
+
+    /// Write bytes into the staged packet (split out for the
+    /// `csum_replace` helpers: the only packet writers). Missing packet
+    /// maps to the existing `NoPacket`, like the read path.
+    pub(crate) fn packet_store(&mut self, addr: i64, bytes: &[u8]) -> Result<(), MemError> {
+        let Some(packet) = self.packet.as_mut() else {
+            return Err(MemError::NoPacket);
+        };
+        packet.store(addr, bytes)
     }
 
     /// Whole-range attempt for [`load_bytes`](Self::load_bytes): `Some`

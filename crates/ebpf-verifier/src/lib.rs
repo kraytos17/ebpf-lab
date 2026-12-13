@@ -287,6 +287,14 @@ pub enum VerifyError {
         /// Requested width (the `end` immediate).
         width: i64,
     },
+    /// Malformed `csum_replace` size: `l3` needs the width itself to be 2
+    /// or 4, `l4` needs the low 4 bits of `flags` to be 2 or 4. Anything
+    /// else cannot execute, so it rejects fail-closed.
+    #[error("invalid csum_replace size at pc {pc}")]
+    InvalidCsumReplace {
+        /// PC of the call instruction.
+        pc: usize,
+    },
 
     /// Illegal/unrecognized instruction.
     #[error("illegal instruction at pc {pc}")]

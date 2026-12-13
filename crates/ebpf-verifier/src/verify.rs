@@ -411,6 +411,90 @@ fn check_csum_data(
     Ok(())
 }
 
+/// Checksum-field offset proof for the `csum_replace` helpers (split out
+/// for line length and sharing): the offset must be scalar, and the
+/// 2-byte field `[off, off+2)` must sit inside the packet. No alignment
+/// check (the VM moves bytes, like `check_csum_buffer`).
+fn check_csum_replace_offset(
+    state: &VerifierState,
+    offset_reg: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    // `Top` degrades through its `hi` (fails bounds naturally);
+    // `Bottom` is dead code and passes without checking.
+    let (lo, hi) = match &state.regs[offset_reg.index()] {
+        RegType::Scalar(Range::Interval { lo, hi }) => (*lo, *hi),
+        RegType::Scalar(Range::Top) => (i64::MIN, i64::MAX),
+        RegType::Scalar(Range::Bottom) => return Ok(()),
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: offset_reg.0 }),
+        _ => {
+            return Err(VerifyError::TypeMismatch {
+                pc,
+                register: offset_reg.0,
+                expected: "scalar offset",
+                found: "pointer",
+            });
+        }
+    };
+    let Some(len) = state.packet_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+    let out_of_bounds =
+        || VerifyError::PacketOutOfBounds { pc, offset: 0, size: 2, packet_len: len };
+    let end_hi = hi.checked_add_unsigned(2).ok_or_else(out_of_bounds)?;
+    let len_i64 = i64::try_from(len).map_err(|_| out_of_bounds())?;
+    if lo < 0 || end_hi > len_i64 {
+        return Err(out_of_bounds());
+    }
+    Ok(())
+}
+
+/// `bpf_l3_csum_replace` (func 10): `r2` = checksum offset, `r3`/`r4`
+/// = old/new field values (init only — values flow into arithmetic,
+/// never into memory), `r5` = field width, exactly 2 or 4. `r1` is
+/// ignored (the machine never reads the context; redirect precedent).
+/// Effect is exact `r0 = 0`; no `may_write_memory` override
+/// (packet-only write: stack marks stay valid, packet loads are `Top`).
+#[derive(Debug, Clone, Copy)]
+pub struct L3CsumReplace;
+
+impl HelperSignature for L3CsumReplace {
+    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        check_csum_replace_offset(state, Reg(2), pc)?;
+        ensure_init(state, Reg(3), pc)?;
+        ensure_init(state, Reg(4), pc)?;
+        match &state.regs[Reg(5).index()] {
+            RegType::Scalar(Range::Interval { lo, hi }) if *lo == 2 && *hi == 2 => {}
+            RegType::Scalar(Range::Interval { lo, hi }) if *lo == 4 && *hi == 4 => {}
+            _ => return Err(VerifyError::InvalidCsumReplace { pc }),
+        }
+        Ok(RegType::Scalar(Range::exact(0)))
+    }
+}
+
+/// `bpf_l4_csum_replace` (func 11): like `l3`, but the width rides in
+/// the low 4 bits of `flags` (`r5`); upper flag bits are ignored
+/// (`PSEUDO_HDR`/`MANGLED_0` change kernel bookkeeping, not the replace
+/// arithmetic the lab runs).
+#[derive(Debug, Clone, Copy)]
+pub struct L4CsumReplace;
+
+impl HelperSignature for L4CsumReplace {
+    fn effect(&self, state: &VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        check_csum_replace_offset(state, Reg(2), pc)?;
+        ensure_init(state, Reg(3), pc)?;
+        ensure_init(state, Reg(4), pc)?;
+        let flags = match &state.regs[Reg(5).index()] {
+            RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => *lo,
+            _ => return Err(VerifyError::InvalidCsumReplace { pc }),
+        };
+        match flags & 0xF {
+            2 | 4 => Ok(RegType::Scalar(Range::exact(0))),
+            _ => Err(VerifyError::InvalidCsumReplace { pc }),
+        }
+    }
+}
+
 /// `bpf_ktime_get_ns` (func 5): monotonic nanoseconds, unbounded above.
 #[derive(Debug, Clone, Copy)]
 pub struct KtimeNs;
@@ -626,7 +710,8 @@ pub struct HelperSignatureRegistry;
 
 impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
-    /// tail call, prandom, ktime, printk, smp id, redirect, csum diff).
+    /// tail call, prandom, ktime, printk, smp id, redirect, csum diff,
+    /// csum replace).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -641,6 +726,8 @@ impl HelperSignatureRegistry {
         static SMP: SmpProcessorId = SmpProcessorId;
         static REDIRECT: Redirect = Redirect;
         static CSUMDIFF: CsumDiff = CsumDiff;
+        static L3REPLACE: L3CsumReplace = L3CsumReplace;
+        static L4REPLACE: L4CsumReplace = L4CsumReplace;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -656,6 +743,8 @@ impl HelperSignatureRegistry {
             8 => Some(&SMP),
             23 => Some(&REDIRECT),
             28 => Some(&CSUMDIFF),
+            10 => Some(&L3REPLACE),
+            11 => Some(&L4REPLACE),
             _ => None,
         }
     }
@@ -2774,12 +2863,13 @@ mod tests {
 
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
-    /// is 8, redirect is 23, csum diff is 28. The stale 43 stays dead
-    /// so a typo'd id cannot silently revive the old numbering.
+    /// is 8, redirect is 23, csum diff is 28, csum replace is 10/11.
+    /// The stale 43 stays dead so a typo'd id cannot silently revive
+    /// the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 12, 23, 28] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
@@ -2889,6 +2979,75 @@ mod tests {
         assert!(matches!(
             super::check_and_transfer(0, &call, &mut mapped, helpers).unwrap_err(),
             VerifyError::MapValueOutOfBounds { .. }
+        ));
+    }
+
+    /// Csum-replace transfer: in-bounds offset with exact size 2
+    /// verifies with `r0` exact 0; past-the-end, `Top` offset, and bad
+    /// sizes reject with the region's or the size variant.
+    #[test]
+    fn csum_replace_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let placed = |func: u32, offset: i64, size: i64| {
+            let mut state = VerifierState::initial_xdp(Some(64), Vec::new());
+            state.regs[2] = RegType::Scalar(Range::Interval { lo: offset, hi: offset });
+            state.regs[3] = RegType::Scalar(Range::exact(1));
+            state.regs[4] = RegType::Scalar(Range::exact(2));
+            state.regs[5] = RegType::Scalar(Range::Interval { lo: size, hi: size });
+            (state, Insn::Call { func })
+        };
+        // Both widths verify in-bounds with `r0` exact 0.
+        for (func, size) in [(10u32, 2i64), (11u32, 2i64)] {
+            let (mut state, call) = placed(func, 24, size);
+            super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+            assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
+        }
+        // `l4` flags carry the size in the low 4 bits (upper ignored).
+        let (mut state, call) = placed(11, 50, 0x12);
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        // Offset 63 leaves 1 byte: the 2-byte field rejects.
+        let (mut state, call) = placed(10, 63, 2);
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
+            VerifyError::PacketOutOfBounds { .. }
+        ));
+        // `Top` offset cannot be bounded: rejects.
+        let mut top = VerifierState::initial_xdp(Some(64), Vec::new());
+        top.regs[2] = RegType::Scalar(Range::Top);
+        top.regs[3] = RegType::Scalar(Range::exact(1));
+        top.regs[4] = RegType::Scalar(Range::exact(2));
+        top.regs[5] = RegType::Scalar(Range::exact(2));
+        assert!(matches!(
+            super::check_and_transfer(0, &Insn::Call { func: 10 }, &mut top, helpers).unwrap_err(),
+            VerifyError::PacketOutOfBounds { .. }
+        ));
+        // Range crossing below zero rejects even though the top fits.
+        let mut crossing = VerifierState::initial_xdp(Some(64), Vec::new());
+        crossing.regs[2] = RegType::Scalar(Range::Interval { lo: -5, hi: 10 });
+        crossing.regs[3] = RegType::Scalar(Range::exact(1));
+        crossing.regs[4] = RegType::Scalar(Range::exact(2));
+        crossing.regs[5] = RegType::Scalar(Range::exact(2));
+        assert!(matches!(
+            super::check_and_transfer(0, &Insn::Call { func: 10 }, &mut crossing, helpers)
+                .unwrap_err(),
+            VerifyError::PacketOutOfBounds { .. }
+        ));
+        // Bad sizes (`3`, and `l4` flags `3`) reject fail-closed.
+        for (func, size) in [(10u32, 3i64), (11u32, 3i64)] {
+            let (mut state, call) = placed(func, 24, size);
+            assert!(matches!(
+                super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
+                VerifyError::InvalidCsumReplace { .. }
+            ));
+        }
+        // Pointer offset rejects with a type error, not bounds.
+        let (mut state, call) = placed(10, 24, 2);
+        state.regs[2] = RegType::StackPtr { offset: -8 };
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
+            VerifyError::TypeMismatch { .. }
         ));
     }
 

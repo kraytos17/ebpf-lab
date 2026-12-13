@@ -187,10 +187,11 @@ impl HelperRegistry {
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
-    /// `bpf_redirect` = 23, `bpf_csum_diff` = 28). Time and randomness
-    /// are deterministic (a per-`Vm` tick and a fixed-seed xorshift),
-    /// so runs are reproducible and agree across optimization. Ids
-    /// follow the kernel uapi table (`linux/bpf.h`).
+    /// `bpf_redirect` = 23, `bpf_csum_diff` = 28, `bpf_l3_csum_replace`
+    /// = 10, `bpf_l4_csum_replace` = 11). Time and randomness are
+    /// deterministic (a per-`Vm` tick and a fixed-seed xorshift), so
+    /// runs are reproducible and agree across optimization. Ids follow
+    /// the kernel uapi table (`linux/bpf.h`).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -201,6 +202,8 @@ impl HelperRegistry {
         r.insert(6, helper_trace_printk);
         r.insert(7, helper_get_prandom_u32);
         r.insert(8, helper_get_smp_processor_id);
+        r.insert(10, helper_l3_csum_replace);
+        r.insert(11, helper_l4_csum_replace);
         r.insert(12, helper_tail_call);
         r.insert(23, helper_bpf_redirect);
         r.insert(28, helper_csum_diff);
@@ -437,6 +440,77 @@ fn helper_csum_diff(vm: &mut Vm) -> StepResult {
         }
         Err(e) => StepResult::Error(e),
     }
+}
+
+/// Incremental 16-bit checksum replace over a `u64` accumulator:
+/// `old + !from + to` with wrapping add, folded to 16 bits.
+/// Kernel-inspired (three folds cover the widest 34-bit sum), documented
+/// as not bit-identical; only the `u16` range is promised.
+fn csum_replace(old: u16, from: u64, to: u64, size: u32) -> u16 {
+    let part = |v: u64| u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+    let narrow = |v: u32| u16::try_from(v & 0xFFFF).unwrap_or(0);
+    let (from, to) = if size == 4 {
+        (part(from), part(to))
+    } else {
+        (u32::from(narrow(part(from))), u32::from(narrow(part(to))))
+    };
+    let mut acc = u64::from(old) + u64::from(!from) + u64::from(to);
+    acc = (acc & 0xFFFF) + (acc >> 16);
+    acc = (acc & 0xFFFF) + (acc >> 16);
+    acc = (acc & 0xFFFF) + (acc >> 16);
+    u16::try_from(acc & 0xFFFF).unwrap_or(0)
+}
+
+/// Shared body for the `csum_replace` helpers: `offset` is the checksum
+/// location, `from`/`to` the field values, `size` the field width (2 or
+/// 4 — anything else is `EINVAL`, kernel-faithful, with no new error).
+fn csum_replace_store(vm: &mut Vm, offset: u32, from: u64, to: u64, size: u32) -> StepResult {
+    if size != 2 && size != 4 {
+        // Kernel `EINVAL`: the verifier rejects these statically, so
+        // accepted programs never land here; unverified runs continue.
+        vm.regs[Reg(0)] = -22;
+        vm.pc += 1;
+        return StepResult::Continue;
+    }
+    let outcome: Result<i64, VmError> = (|| {
+        let at = i64::from(offset).checked_add(PACKET_BASE).ok_or_else(|| {
+            VmError::Memory(MemError::OutOfBounds { addr: i64::from(offset), size: 2 })
+        })?;
+        let bytes = vm.read_guest_bytes(at, 2)?;
+        let old = u16::from_be_bytes([bytes[0], bytes[1]]);
+        vm.memory.packet_store(at, &csum_replace(old, from, to, size).to_be_bytes())?;
+        Ok(0)
+    })();
+    match outcome {
+        Ok(value) => {
+            vm.regs[Reg(0)] = value;
+            vm.pc += 1;
+            StepResult::Continue
+        }
+        Err(e) => StepResult::Error(e),
+    }
+}
+
+/// `bpf_l3_csum_replace` (func 10): `r2` = checksum offset, `r3`/`r4` =
+/// old/new field values, `r5` = field width (2 or 4).
+fn helper_l3_csum_replace(vm: &mut Vm) -> StepResult {
+    let offset = u32::try_from(vm.regs[Reg(2)]).unwrap_or(u32::MAX);
+    let from = u64::try_from(vm.regs[Reg(3)] & 0xFFFF_FFFF).unwrap_or(0);
+    let to = u64::try_from(vm.regs[Reg(4)] & 0xFFFF_FFFF).unwrap_or(0);
+    let size = u32::try_from(vm.regs[Reg(5)] & 0xFFFF_FFFF).unwrap_or(0);
+    csum_replace_store(vm, offset, from, to, size)
+}
+
+/// `bpf_l4_csum_replace` (func 11): like `l3`, but the width rides in
+/// the low 4 bits of `flags` (`r5`); upper flag bits are ignored
+/// (`PSEUDO_HDR`/`MANGLED_0` change kernel bookkeeping, not the replace
+/// arithmetic the lab runs).
+fn helper_l4_csum_replace(vm: &mut Vm) -> StepResult {
+    let offset = u32::try_from(vm.regs[Reg(2)]).unwrap_or(u32::MAX);
+    let from = u64::try_from(vm.regs[Reg(3)] & 0xFFFF_FFFF).unwrap_or(0);
+    let to = u64::try_from(vm.regs[Reg(4)] & 0xFFFF_FFFF).unwrap_or(0);
+    let flags = u32::try_from(vm.regs[Reg(5)] & 0xFFFF_FFFF).unwrap_or(0);
+    csum_replace_store(vm, offset, from, to, flags & 0xF)
 }
 
 /// `bpf_get_prandom_u32` (func 7): fixed-seed xorshift64* masked to
@@ -1534,6 +1608,83 @@ mod tests {
             w(0x95, 0, 0, 0, 0),
         ];
         assert_eq!(run_builtins(&prog), Ok(7));
+    }
+
+    /// Run `words` on a zeroed `len`-byte packet; returns the machine
+    /// for post-run byte assertions.
+    fn run_packet(words: &[[u8; 8]], len: usize) -> (Vm, RunOutcome) {
+        let bytes: Vec<u8> = words.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        vm.install_xdp_packet(PacketBuffer::from(vec![0u8; len]));
+        let outcome = vm.run(10_000);
+        (vm, outcome)
+    }
+
+    #[test]
+    fn csum_l3_replace_updates_packet() {
+        // `call 10` at offset 10 (`from=1, to=2, size=2`) on zeroed
+        // bytes: `0 + ~1 + 2` folds to 1, stored big-endian.
+        let prog = [
+            w(0xb7, 2, 0, 0, 10),
+            w(0xb7, 3, 0, 0, 1),
+            w(0xb7, 4, 0, 0, 2),
+            w(0xb7, 5, 0, 0, 2),
+            w(0x85, 0, 0, 0, 10),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let (vm, outcome) = run_packet(&prog, 64);
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE + 10, 2), Ok(vec![0, 1]));
+    }
+
+    #[test]
+    fn csum_l4_replace_ignores_upper_flags() {
+        // `flags=0x12` carries size 2 in the low 4 bits; `call 11`
+        // behaves like `l3` and exits 0.
+        let prog = [
+            w(0xb7, 2, 0, 0, 20),
+            w(0xb7, 3, 0, 0, 3),
+            w(0xb7, 4, 0, 0, 4),
+            w(0xb7, 5, 0, 0, 0x12),
+            w(0x85, 0, 0, 0, 11),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let (vm, outcome) = run_packet(&prog, 64);
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE + 20, 2), Ok(vec![0, 1]));
+    }
+
+    #[test]
+    fn csum_replace_faults_past_end() {
+        // Offset 63 leaves 1 byte of a 64-byte packet: the 2-byte read
+        // faults instead of writing.
+        let prog = [
+            w(0xb7, 2, 0, 0, 63),
+            w(0xb7, 3, 0, 0, 1),
+            w(0xb7, 4, 0, 0, 2),
+            w(0xb7, 5, 0, 0, 2),
+            w(0x85, 0, 0, 0, 10),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let (_, outcome) = run_packet(&prog, 64);
+        assert!(matches!(outcome, Err(VmError::Memory(_))));
+    }
+
+    #[test]
+    fn csum_replace_bad_size_returns_einval() {
+        // `size=3` is not executable: `r0 = -22`, packet untouched.
+        let prog = [
+            w(0xb7, 2, 0, 0, 10),
+            w(0xb7, 3, 0, 0, 1),
+            w(0xb7, 4, 0, 0, 2),
+            w(0xb7, 5, 0, 0, 3),
+            w(0x85, 0, 0, 0, 10),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let (vm, outcome) = run_packet(&prog, 64);
+        assert_eq!(outcome, Ok(-22));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE + 10, 2), Ok(vec![0, 0]));
     }
 
     #[test]

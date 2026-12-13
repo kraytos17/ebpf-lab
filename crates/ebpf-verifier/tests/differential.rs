@@ -295,6 +295,29 @@ fn arb_stack_off() -> impl Strategy<Value = i16> {
     (-4i16..0).prop_map(|k| k * 8)
 }
 
+/// Fixed helper-call shape (split out of `arb_raw` for line length).
+fn arb_call(imm: i32) -> impl Strategy<Value = Raw> {
+    Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm })
+}
+
+/// Fixed helper calls (split out of `arb_raw` for line length).
+/// Weights preserved: one outer arm of weight 5 around five inner
+/// weight-1 arms keeps the exact pre-extraction distribution.
+fn arb_calls() -> impl Strategy<Value = Raw> {
+    prop_oneof![
+        // Tail call: miss/fallthrough paths (no maps staged here).
+        1 => arb_call(12),
+        // Redirect: ignores args, returns the disposition.
+        1 => arb_call(23),
+        // Csum diff: buffer checks mirror `load_bytes`.
+        1 => arb_call(28),
+        // Csum replace: rejection paths (no packet context here).
+        1 => arb_call(10),
+        // Csum replace: rejection paths (no packet context here).
+        1 => arb_call(11),
+    ]
+}
+
 fn arb_raw() -> impl Strategy<Value = Raw> {
     prop_oneof![
         6 => (arb_reg(), -16i32..16).prop_map(|(dst, imm)| Raw { op: 0xb7, dst, src: 0, off: 0, imm }),
@@ -356,16 +379,8 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
         // offset-shift and `Top`-degradation paths.
         1 => (arb_reg(), Just(10u8))
             .prop_map(|(dst, src)| Raw { op: 0xbf, dst, src, off: 0, imm: 0 }),
-        // Tail call with no maps staged: exact fds miss, fuzzy fds fall
-        // through with `r0 = 0` — MemError-freedom holds either way.
-        1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 12 }),
-        // Redirect ignores its arguments and returns the disposition —
-        // MemError-freedom holds on every path through it.
-        1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 23 }),
-        // Csum diff reads two buffers and a seed: buffer regs from the
-        // small universe mostly reject, and accepts execute through the
-        // same `load_bytes` checks the transfer mirrors.
-        1 => Just(Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 28 }),
+        // Fixed helper calls: weight 5 around five uniform inner arms.
+        5 => arb_calls(),
         1 => (arb_reg(), arb_mem_base(), arb_stack_off())
             .prop_map(|(dst, base, off)| Raw { op: 0x79, dst, src: base, off, imm: 0 }),
         // Narrow loads/stores + immediate stores: width and alignment
