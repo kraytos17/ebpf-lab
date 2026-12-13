@@ -599,6 +599,41 @@ fn lookup_inverted(fd: i32, key: i32, access: Raw) -> Vec<Raw> {
     ]
 }
 
+/// Shape B2: ranged index — fd-1 lookup feeds a byte the two-sided
+/// guards narrow to `[0,3]`, fd-2 lookup yields the array, and a
+/// register add plus byte load exercises the shifted `MapPtr`.
+/// `test_maps` byte 1 is `0`, so the guards pass and the run exits
+/// clean (never a fault); the verifier accepts the whole shape.
+/// Jumps are `target - pc - 1`, like `lookup_direct`.
+fn lookup_ranged_index() -> Vec<Raw> {
+    let [ld1_lo, ld1_hi] = ld_imm64(1, 1);
+    let [k1, k2, k3] = key_setup(1);
+    let [ld2_lo, ld2_hi] = ld_imm64(1, 2);
+    let [m1, m2, m3] = key_setup(0);
+    vec![
+        ld1_lo,
+        ld1_hi,
+        k1,
+        k2,
+        k3,
+        Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 1 },
+        Raw { op: 0x15, dst: 0, src: 0, off: 12, imm: 0 },
+        Raw { op: 0x71, dst: 3, src: 0, off: 1, imm: 0 },
+        Raw { op: 0x35, dst: 3, src: 0, off: 10, imm: 4 },
+        Raw { op: 0xa5, dst: 3, src: 0, off: 9, imm: 0 },
+        ld2_lo,
+        ld2_hi,
+        m1,
+        m2,
+        m3,
+        Raw { op: 0x85, dst: 0, src: 0, off: 0, imm: 1 },
+        Raw { op: 0x15, dst: 0, src: 0, off: 2, imm: 0 },
+        Raw { op: 0x0f, dst: 0, src: 3, off: 0, imm: 0 },
+        Raw { op: 0x71, dst: 0, src: 0, off: 0, imm: 0 },
+        Raw { op: 0x95, dst: 0, src: 0, off: 0, imm: 0 },
+    ]
+}
+
 /// Shape C: update — key at `[r10-8]`, value at `[r10-16]` (fd 1 dw /
 /// fd 2 w, exactly `value_size` initialized bytes), flags in `r4`.
 /// Covers `MapUpdate`'s key/value checks and the VM's `0`/`-1`
@@ -678,6 +713,7 @@ fn arb_map_seq() -> impl Strategy<Value = Vec<Raw>> {
             .prop_map(|(key, fd, flags)| update_seq(fd, key, flags)),
         1 => (arb_map_key(), prop_oneof![Just(1i32), Just(2i32)])
             .prop_map(|(key, fd)| delete_seq(fd, key)),
+        1 => prop_oneof![Just(())].prop_map(|()| lookup_ranged_index()),
     ]
 }
 

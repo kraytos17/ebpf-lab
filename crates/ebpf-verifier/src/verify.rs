@@ -312,34 +312,39 @@ fn check_csum_buffer(
             });
         }
     };
-    if let Some(fd) = map_value_fd(state, ptr, pc)? {
+    if let Some((fd, base_off)) = map_value_fd(state, ptr, pc)? {
         let desc = map_desc(state, fd).ok_or(VerifyError::BadMapFd { pc, fd })?;
-        let out_of_bounds = || VerifyError::MapValueOutOfBounds {
-            pc,
-            fd,
-            offset: 0,
-            size: u8::try_from(size_hi).unwrap_or(u8::MAX),
-            value_size: desc.value_size,
+        // Bulk span starts at the proven base offset: dynamic size
+        // extends the whole base range, not just an exact base.
+        // `Top`/`Bottom` bases name no concrete span: fail closed.
+        let Range::Interval { lo: blo, hi: bhi } = base_off else {
+            return Err(VerifyError::MapValueOutOfBounds {
+                pc,
+                fd,
+                offset: i32::MAX,
+                size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+                value_size: desc.value_size,
+            });
         };
-        let size = u64::try_from(size_hi).map_err(|_| out_of_bounds())?;
-        let end = usize::try_from(size).map_err(|_| out_of_bounds())?;
-        if end > desc.value_size {
-            return Err(out_of_bounds());
-        }
-        // Member containment from offset 0, mirroring
+
+        let size_u8 = u8::try_from(size_hi).unwrap_or(u8::MAX);
+        let (lo_u, end_u) = map_span_bounds(desc, fd, blo, bhi, size_hi, size_u8, pc)?;
+        // Member containment over the whole span, mirroring
         // `check_map_value_bounds` without the alignment check.
+        // Exact-zero bases reduce to the old shape (`offset == 0`
+        // members); ranged bases must fit one member.
         if let Some(layout) = desc.btf_value.as_ref()
             && !layout.members.is_empty()
-            && end != desc.value_size
+            && (lo_u != 0 || end_u != desc.value_size)
             && !layout.members.iter().any(|member| {
-                member.offset == 0 && end <= member.offset.saturating_add(member.size)
+                member.offset <= lo_u && end_u <= member.offset.saturating_add(member.size)
             })
         {
             return Err(VerifyError::MapMemberOutOfBounds {
                 pc,
                 fd,
-                offset: 0,
-                size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+                offset: i32::try_from(blo).unwrap_or(if blo < 0 { i32::MIN } else { i32::MAX }),
+                size: size_u8,
                 value_size: desc.value_size,
             });
         }
@@ -658,16 +663,17 @@ fn map_fd_in(state: &VerifierState, reg: Reg, pc: usize) -> Result<Option<i64>, 
 
 /// Resolve a map-value base register.
 ///
-/// Proven pointers yield their fd; nullable pointers reject (a lookup
-/// miss leaves no value behind, so there is nothing safe to access);
-/// anything else yields `None` so the caller uses the stack/packet path.
+/// Proven pointers yield their fd plus the proven offset; nullable
+/// pointers reject (a lookup miss leaves no value behind, so there is
+/// nothing safe to access); anything else yields `None` so the caller
+/// uses the stack/packet path.
 const fn map_value_fd(
     state: &VerifierState,
     base: Reg,
     pc: usize,
-) -> Result<Option<i64>, VerifyError> {
+) -> Result<Option<(i64, Range)>, VerifyError> {
     match state.regs[base.index()] {
-        RegType::MapPtr { fd } => Ok(Some(fd)),
+        RegType::MapPtr { fd, offset } => Ok(Some((fd, offset))),
         RegType::MaybeMapPtr { fd } => {
             Err(VerifyError::NullMapPtrAccess { pc, register: base.0, fd })
         }
@@ -1814,6 +1820,14 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                         state.regs[dst.index()] = RegType::MutDataPtr { offset };
                         return true;
                     }
+                    RegType::MapPtr { fd, offset } => {
+                        // Copies of a proven pointer share its facts
+                        // (same fd, same offset bounds), so the copy
+                        // is exact — unlike `MaybeMapPtr`, which has
+                        // no facts to share and still degrades.
+                        state.regs[dst.index()] = RegType::MapPtr { fd, offset };
+                        return true;
+                    }
                     RegType::XdpMdPtr => {
                         state.regs[dst.index()] = RegType::XdpMdPtr;
                         return true;
@@ -1873,6 +1887,9 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                     }
                     RegType::MutDataPtr { offset } => {
                         Some(RegType::MutDataPtr { offset: shifted(offset) })
+                    }
+                    RegType::MapPtr { fd, offset } => {
+                        Some(RegType::MapPtr { fd, offset: shifted(offset) })
                     }
                     _ => None,
                 };
@@ -1990,8 +2007,9 @@ fn check_atomic_add(
     pc: usize,
 ) -> Result<(), VerifyError> {
     ensure_init(state, src, pc)?;
-    if let Some(fd) = map_value_fd(state, base, pc)? {
-        check_map_value_bounds(state, fd, offset, size, pc)?;
+    if let Some((fd, base_off)) = map_value_fd(state, base, pc)? {
+        let start = base_off + Range::exact(i64::from(offset));
+        check_map_value_bounds(state, fd, start, size, pc)?;
     } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
         check_data_bounds(state, base_off, offset, size, pc, state.writable_data_len)?;
     } else if matches!(
@@ -2043,10 +2061,12 @@ fn check_and_transfer(
             }
         }
         Insn::Load { size, dst, base, offset } => {
-            if let Some(fd) = map_value_fd(state, *base, pc)? {
+            if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
                 // Map value memory: the VM serves it from scratch, so an
-                // in-bounds read succeeds; the descriptor bounds it.
-                check_map_value_bounds(state, fd, *offset, *size, pc)?;
+                // in-bounds read succeeds; the descriptor bounds the
+                // combined base-plus-immediate span.
+                let start = base_off + Range::exact(i64::from(*offset));
+                check_map_value_bounds(state, fd, start, *size, pc)?;
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
@@ -2092,10 +2112,12 @@ fn check_and_transfer(
                 Operand::Reg(r) => ensure_init(state, *r, pc)?,
                 Operand::Imm(_) => {}
             }
-            if let Some(fd) = map_value_fd(state, *base, pc)? {
+            if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
                 // Scratch is always readable/writable; the descriptor
-                // bounds the access and alignment still matches the VM.
-                check_map_value_bounds(state, fd, *offset, *size, pc)?;
+                // bounds the combined span and alignment still matches
+                // the VM.
+                let start = base_off + Range::exact(i64::from(*offset));
+                check_map_value_bounds(state, fd, start, *size, pc)?;
             } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
                 // Staged writable data accepts in-bounds stores (bounds
                 // before alignment, same priority as the VM); the image
@@ -2172,7 +2194,13 @@ fn refine_reg(reg: &mut RegType, incoming: &RegType, op: JumpOp, k: i64, taken: 
             other => other,
         };
         if matches!(op, JumpOp::Eq) && k == 0 {
-            *reg = if taken { RegType::Scalar(Range::exact(0)) } else { RegType::MapPtr { fd } };
+            // The non-null edge is the lookup base itself, so the
+            // proven offset starts exact at 0.
+            *reg = if taken {
+                RegType::Scalar(Range::exact(0))
+            } else {
+                RegType::MapPtr { fd, offset: Range::exact(0) }
+            };
         }
         return;
     }
@@ -2198,72 +2226,108 @@ const fn jump_info_reg(insn: &Insn) -> Option<(JumpOp, Reg, Reg)> {
     }
 }
 
+/// Prove a `[lo, hi + extra)` span lies inside a map value, returning
+/// both bounds as `usize`. Shared by fixed-width accesses and dynamic
+/// bulk helpers: negative starts, negative extents, overflowing ends,
+/// and past-the-value spans all reject with `MapValueOutOfBounds`
+/// (error offset reports the clamped span start). Bounds before
+/// everything, like the VM.
+fn map_span_bounds(
+    desc: &MapDesc,
+    fd: i64,
+    lo: i64,
+    hi: i64,
+    extra: i64,
+    size: u8,
+    pc: usize,
+) -> Result<(usize, usize), VerifyError> {
+    let report = i32::try_from(lo).unwrap_or(if lo < 0 { i32::MIN } else { i32::MAX });
+    let out_of_bounds = || VerifyError::MapValueOutOfBounds {
+        pc,
+        fd,
+        offset: report,
+        size,
+        value_size: desc.value_size,
+    };
+    if lo < 0 || extra < 0 {
+        return Err(out_of_bounds());
+    }
+    let hi_end = hi.checked_add(extra).ok_or_else(out_of_bounds)?;
+    let Ok(end_u) = usize::try_from(hi_end) else {
+        return Err(out_of_bounds());
+    };
+    if end_u > desc.value_size {
+        return Err(out_of_bounds());
+    }
+    let Ok(lo_u) = usize::try_from(lo) else {
+        return Err(out_of_bounds());
+    };
+    Ok((lo_u, end_u))
+}
+
 /// Check a map-value access against the descriptor's `value_size`.
 ///
-/// Bounds before alignment mirrors the VM (`scratch_load` /
-/// `scratch_store`): a straddling access reports out-of-bounds, not
-/// misalignment. A missing descriptor rejects as `BadMapFd` (defensive:
-/// validated configs install the descriptor before any pointer to it can
-/// exist).
+/// `start` is the combined `[base_lo + imm, base_hi + imm]` span, so
+/// ranged base offsets shift the whole window. Bounds before alignment
+/// mirrors the VM (`scratch_load` / `scratch_store`): a straddling
+/// access reports out-of-bounds, not misalignment. A missing
+/// descriptor rejects as `BadMapFd` (defensive: validated configs
+/// install the descriptor before any pointer to it can exist).
+/// Alignment runs last: byte accesses always pass, wider ones require
+/// an exact aligned start (a ranged start cannot prove alignment
+/// without stride tracking — fail closed, not silent).
 fn check_map_value_bounds(
     state: &VerifierState,
     fd: i64,
-    offset: i16,
+    start: Range,
     size: MemSize,
     pc: usize,
 ) -> Result<(), VerifyError> {
     let desc = map_desc(state, fd).ok_or(VerifyError::BadMapFd { pc, fd })?;
-    let width = usize::from(size.bytes());
-    let out_of_bounds = || VerifyError::MapValueOutOfBounds {
-        pc,
-        fd,
-        offset: i32::from(offset),
-        size: size.bytes(),
-        value_size: desc.value_size,
+    // `Top`/`Bottom` starts name no concrete span: fail closed (a
+    // `Top` offset is unprovable by construction, and `Bottom` is
+    // unreachable).
+    let Range::Interval { lo, hi } = start else {
+        return Err(VerifyError::MapValueOutOfBounds {
+            pc,
+            fd,
+            offset: i32::MAX,
+            size: size.bytes(),
+            value_size: desc.value_size,
+        });
     };
-
-    let start = usize::try_from(offset).map_err(|_| out_of_bounds())?;
-    let end = start.checked_add(width).ok_or_else(out_of_bounds)?;
-    if end > desc.value_size {
-        return Err(out_of_bounds());
-    }
+    let width_i64 = i64::from(size.bytes());
+    let (lo_u, hi_end_u) = map_span_bounds(desc, fd, lo, hi, width_i64, size.bytes(), pc)?;
+    // Span bounds succeeded, so `lo` is a non-negative `i32`-range
+    // value; the clamp only satisfies the type checker.
+    let report = || i32::try_from(lo).unwrap_or(i32::MAX);
     // BTF member containment runs in the bounds phase (before the
     // alignment check below): when a layout is staged and the access
-    // is not whole-value, some member must contain it. Unions satisfy
-    // this through overlap, nested structs through the outer member —
-    // any cross-boundary access fails every top member, no recursion.
+    // is not whole-value, the whole span must sit inside a single
+    // member. Unions satisfy this through overlap, nested structs
+    // through the outer member — any cross-boundary span fails every
+    // top member, no recursion.
     if let Some(layout) = desc.btf_value.as_ref()
         && !layout.members.is_empty()
-        && (start != 0 || width != desc.value_size)
+        && (lo_u != 0 || hi_end_u != desc.value_size)
         && !layout.members.iter().any(|member| {
-            member.offset <= start && end <= member.offset.saturating_add(member.size)
+            member.offset <= lo_u && hi_end_u <= member.offset.saturating_add(member.size)
         })
     {
         return Err(VerifyError::MapMemberOutOfBounds {
             pc,
             fd,
-            offset: i32::from(offset),
+            offset: report(),
             size: size.bytes(),
             value_size: desc.value_size,
         });
     }
-    check_map_align(offset, size, pc)
-}
-
-/// Alignment check for map-scratch accesses.
-///
-/// The scratch base is 8-aligned, so the instruction offset's alignment
-/// coincides with the absolute address's (same argument as the stack
-/// path in [`check_mem_access`]). Runs after [`check_map_value_bounds`];
-/// the VM faults past-the-value reads as `OutOfBounds`.
-fn check_map_align(offset: i16, size: MemSize, pc: usize) -> Result<(), VerifyError> {
-    let width = i64::from(size.bytes());
-    if width > 1 && i64::from(offset).rem_euclid(width) != 0 {
-        return Err(VerifyError::MisalignedAccess {
-            pc,
-            offset: i32::from(offset),
-            size: size.bytes(),
-        });
+    // Alignment runs after bounds, like the stack path: the scratch
+    // base is 8-aligned, so the span start's alignment coincides with
+    // the absolute address's. A ranged start cannot prove alignment
+    // without stride tracking — fail closed, not silent.
+    if width_i64 > 1 && (lo != hi || lo.rem_euclid(width_i64) != 0) {
+        return Err(VerifyError::MisalignedAccess { pc, offset: report(), size: size.bytes() });
     }
     Ok(())
 }
@@ -2830,8 +2894,14 @@ mod tests {
         // Immediate `== 0` / `!= 0` are the only refining comparisons:
         // null edge → exact-zero scalar, non-null edge → proven pointer.
         assert_eq!(edge(&maybe, JumpOp::Eq, 0, true), RegType::Scalar(Range::exact(0)));
-        assert_eq!(edge(&maybe, JumpOp::Eq, 0, false), RegType::MapPtr { fd: 1 });
-        assert_eq!(edge(&maybe, JumpOp::Ne, 0, true), RegType::MapPtr { fd: 1 });
+        assert_eq!(
+            edge(&maybe, JumpOp::Eq, 0, false),
+            RegType::MapPtr { fd: 1, offset: Range::exact(0) }
+        );
+        assert_eq!(
+            edge(&maybe, JumpOp::Ne, 0, true),
+            RegType::MapPtr { fd: 1, offset: Range::exact(0) }
+        );
         assert_eq!(edge(&maybe, JumpOp::Ne, 0, false), RegType::Scalar(Range::exact(0)));
         // Non-zero k against a null check, and every other comparison,
         // leave the nullable pointer unchanged on both edges.
@@ -2852,7 +2922,7 @@ mod tests {
         // not collapse it to a scalar — the guard already happened, and a
         // later block terminator comparing this register would otherwise
         // destroy provenance.
-        let proven = RegType::MapPtr { fd: 1 };
+        let proven = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         for (op, k, taken) in [
             (JumpOp::Eq, 0, true),
             (JumpOp::Eq, 0, false),
@@ -3027,27 +3097,43 @@ mod tests {
         };
         let state = VerifierState::initial_with_maps(vec![None, Some(desc(Some(layout)))]);
         // Inside member `a`: fine.
-        super::check_map_value_bounds(&state, 1, 0, MemSize::W, 0).unwrap();
+        super::check_map_value_bounds(&state, 1, Range::exact(0), MemSize::W, 0).unwrap();
         // Straddling `a`/`b`: member error, not whole-value-OK.
         assert_eq!(
-            super::check_map_value_bounds(&state, 1, 2, MemSize::W, 0).unwrap_err(),
+            super::check_map_value_bounds(&state, 1, Range::exact(2), MemSize::W, 0).unwrap_err(),
             VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
         );
         // Whole value (memset shape): always passes.
-        super::check_map_value_bounds(&state, 1, 0, MemSize::Dw, 0).unwrap();
+        super::check_map_value_bounds(&state, 1, Range::exact(0), MemSize::Dw, 0).unwrap();
         // Past the value entirely: the old variant, unchanged.
         assert_eq!(
-            super::check_map_value_bounds(&state, 1, 8, MemSize::W, 0).unwrap_err(),
+            super::check_map_value_bounds(&state, 1, Range::exact(8), MemSize::W, 0).unwrap_err(),
             VerifyError::MapValueOutOfBounds { pc: 0, fd: 1, offset: 8, size: 4, value_size: 8 }
         );
         // No staged layout: whole-value bounds pass (alignment still
         // applies, proving the fallback reached the alignment stage).
         let mut plain = VerifierState::initial_with_maps(vec![None, Some(desc(None))]);
-        plain.regs[1] = RegType::MapPtr { fd: 1 };
+        plain.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         assert!(matches!(
-            super::check_map_value_bounds(&plain, 1, 2, MemSize::W, 0),
+            super::check_map_value_bounds(&plain, 1, Range::exact(2), MemSize::W, 0),
             Err(VerifyError::MisalignedAccess { .. })
         ));
+        // Ranged start inside one member verifies; a span past the
+        // value end rejects out-of-bounds (bounds before alignment
+        // and membership, same priority as the VM).
+        super::check_map_value_bounds(&state, 1, Range::Interval { lo: 0, hi: 3 }, MemSize::B, 0)
+            .unwrap();
+        assert_eq!(
+            super::check_map_value_bounds(
+                &state,
+                1,
+                Range::Interval { lo: 0, hi: 8 },
+                MemSize::B,
+                0
+            )
+            .unwrap_err(),
+            VerifyError::MapValueOutOfBounds { pc: 0, fd: 1, offset: 0, size: 1, value_size: 8 }
+        );
         // The store path funnels through the same check.
         let mut filled = VerifierState::initial_with_maps(vec![
             None,
@@ -3059,7 +3145,7 @@ mod tests {
                 ],
             }))),
         ]);
-        filled.regs[1] = RegType::MapPtr { fd: 1 };
+        filled.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         filled.regs[2] = RegType::Scalar(Range::exact(0));
         let store =
             Insn::Store { size: MemSize::W, base: Reg(1), offset: 2, src: Operand::Reg(Reg(2)) };
@@ -3139,7 +3225,7 @@ mod tests {
         let helpers = super::HelperSignatureRegistry::built_in();
         // In-member add verifies.
         let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
-        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         mapped.regs[2] = RegType::Scalar(Range::exact(1));
         let add = Insn::AtomicAdd { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
         super::check_and_transfer(0, &add, &mut mapped, helpers).unwrap();
@@ -3193,7 +3279,7 @@ mod tests {
         let helpers = super::HelperSignatureRegistry::built_in();
         // In-member fetch verifies and clobbers the addend to `Top`.
         let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
-        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         mapped.regs[2] = RegType::Scalar(Range::exact(1));
         let fetch = Insn::FetchAdd { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
         super::check_and_transfer(0, &fetch, &mut mapped, helpers).unwrap();
@@ -3267,7 +3353,7 @@ mod tests {
         ));
         let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         ptr_idx.regs[2] = RegType::Scalar(Range::exact(1));
-        ptr_idx.regs[3] = RegType::MapPtr { fd: 1 };
+        ptr_idx.regs[3] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         assert!(matches!(
             super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
             VerifyError::InvalidTailCall { .. }
@@ -3321,7 +3407,7 @@ mod tests {
         ));
         let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         ptr_idx.regs[1] = RegType::Scalar(Range::exact(1));
-        ptr_idx.regs[2] = RegType::MapPtr { fd: 1 };
+        ptr_idx.regs[2] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         ptr_idx.regs[3] = RegType::Scalar(Range::exact(0));
         assert!(matches!(
             super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
@@ -3352,6 +3438,55 @@ mod tests {
         fuzzy.regs[3] = RegType::Scalar(Range::exact(0));
         super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap();
         assert_eq!(fuzzy.regs[0], RegType::Scalar(Range::exact(4)));
+    }
+
+    /// Map-pointer arithmetic: `Mov` copies fd and offset whole, and
+    /// `Add`/`Sub` with an `Interval` delta shift the offset window
+    /// (mirroring the packet-pointer rule); a `Top` delta still
+    /// degrades to a scalar.
+    #[test]
+    fn map_ptr_add_ranged_delta() {
+        use ebpf_isa::insn::{AluOp, Insn, Operand};
+        use ebpf_isa::{Reg, Width};
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let add =
+            Insn::Alu { width: Width::B64, op: AluOp::Add, dst: Reg(3), src: Operand::Reg(Reg(2)) };
+        let sub =
+            Insn::Alu { width: Width::B64, op: AluOp::Sub, dst: Reg(3), src: Operand::Reg(Reg(2)) };
+        // `MapPtr{2,[0,0]} + [0,7]` shifts to `[0,7]`.
+        let mut state = VerifierState::initial_xdp(Some(64), Vec::new());
+        state.regs[3] = RegType::MapPtr { fd: 2, offset: Range::exact(0) };
+        state.regs[2] = RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
+        super::check_and_transfer(0, &add, &mut state, helpers).unwrap();
+        assert_eq!(
+            state.regs[3],
+            RegType::MapPtr { fd: 2, offset: Range::Interval { lo: 0, hi: 7 } }
+        );
+        // `Sub` mirrors with interval subtraction.
+        let mut down = VerifierState::initial_xdp(Some(64), Vec::new());
+        down.regs[3] = RegType::MapPtr { fd: 2, offset: Range::exact(10) };
+        down.regs[2] = RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
+        super::check_and_transfer(0, &sub, &mut down, helpers).unwrap();
+        assert_eq!(
+            down.regs[3],
+            RegType::MapPtr { fd: 2, offset: Range::Interval { lo: 3, hi: 10 } }
+        );
+        // `Mov` copies fd and offset whole (no alias class is created:
+        // both registers share the same proven facts).
+        let mov =
+            Insn::Alu { width: Width::B64, op: AluOp::Mov, dst: Reg(4), src: Operand::Reg(Reg(3)) };
+        super::check_and_transfer(0, &mov, &mut state, helpers).unwrap();
+        assert_eq!(
+            state.regs[4],
+            RegType::MapPtr { fd: 2, offset: Range::Interval { lo: 0, hi: 7 } }
+        );
+        // A `Top` delta still degrades instead of shifting.
+        let mut fuzzy = VerifierState::initial_xdp(Some(64), Vec::new());
+        fuzzy.regs[3] = RegType::MapPtr { fd: 2, offset: Range::exact(0) };
+        fuzzy.regs[2] = RegType::Scalar(Range::Top);
+        super::check_and_transfer(0, &add, &mut fuzzy, helpers).unwrap();
+        assert_eq!(fuzzy.regs[3], RegType::Scalar(Range::Top));
     }
 
     /// Redirect-neigh transfer: scalar ifindex plus exact-0
@@ -3710,7 +3845,7 @@ mod tests {
             btf_value: None,
         };
         let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
-        mapped.regs[1] = RegType::MapPtr { fd: 1 };
+        mapped.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         mapped.regs[2] = RegType::Scalar(Range::exact(8));
         mapped.regs[3] = RegType::Scalar(Range::exact(0));
         mapped.regs[4] = RegType::Scalar(Range::exact(0));

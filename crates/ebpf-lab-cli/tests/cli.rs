@@ -443,6 +443,28 @@ fn verify_maps_bad_fd_rejected() {
 }
 
 #[test]
+fn verify_run_map_ranged_value_access() {
+    // Ranged index into a map value: the hash byte narrows `[0,3]`,
+    // the ranged add keeps a `MapPtr`, and the byte load exits 42.
+    let out = run_ok(&["disasm", &fixture("map_ranged_value_access.bin").to_string_lossy()]);
+    assert!(out.contains("add r0, r3"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_ranged_value_access.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_ranged_value_access.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("exit: 42"), "out: {out}");
+}
+
+#[test]
 fn verify_maps_guarded_value_access() {
     let out = run_ok(&[
         "verify",

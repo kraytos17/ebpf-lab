@@ -278,10 +278,14 @@ pub enum RegType {
     ///
     /// Non-null by construction: the only way to obtain it is a successful
     /// null check on a [`RegType::MaybeMapPtr`]. Carries the map fd so
-    /// accesses are checked against `value_size`.
+    /// accesses are checked against `value_size`, plus the proven byte
+    /// offset into the value (`exact(0)` at lookup, shifted by
+    /// pointer arithmetic).
     MapPtr {
         /// File descriptor of the map the pointer belongs to.
         fd: i64,
+        /// Proven byte offset into the map value.
+        offset: Range,
     },
     /// A possibly-null pointer to a map value, from `bpf_map_lookup_elem`.
     ///
@@ -347,18 +351,18 @@ impl RegType {
                     Self::Scalar(Range::Top)
                 }
             }
-            (Self::MapPtr { fd: f1 }, Self::MapPtr { fd: f2 }) => {
+            (Self::MapPtr { fd: f1, offset: o1 }, Self::MapPtr { fd: f2, offset: o2 }) => {
                 if *f1 == *f2 {
-                    Self::MapPtr { fd: *f1 }
+                    Self::MapPtr { fd: *f1, offset: o1.join(*o2) }
                 } else {
                     Self::Scalar(Range::Top)
                 }
             }
             (
-                Self::MaybeMapPtr { fd: f1 } | Self::MapPtr { fd: f1 },
+                Self::MaybeMapPtr { fd: f1 } | Self::MapPtr { fd: f1, .. },
                 Self::MaybeMapPtr { fd: f2 },
             )
-            | (Self::MaybeMapPtr { fd: f2 }, Self::MapPtr { fd: f1 }) => {
+            | (Self::MaybeMapPtr { fd: f2 }, Self::MapPtr { fd: f1, .. }) => {
                 if *f1 == *f2 {
                     Self::MaybeMapPtr { fd: *f1 }
                 } else {
@@ -401,7 +405,7 @@ impl fmt::Display for RegType {
             Self::NotInit => f.write_str("⊥"),
             Self::Scalar(r) => write!(f, "s:{r}"),
             Self::StackPtr { offset } => write!(f, "sp+{offset}"),
-            Self::MapPtr { fd } => write!(f, "mp({fd})"),
+            Self::MapPtr { fd, .. } => write!(f, "mp({fd})"),
             Self::MaybeMapPtr { fd } => write!(f, "?mp({fd})"),
             Self::XdpMdPtr => f.write_str("xdp_md"),
             Self::PacketPtr { offset } => write!(f, "pkt+{offset}"),
@@ -590,6 +594,11 @@ impl VerifierState {
             }
             (RegType::DataPtr { offset: o1 }, RegType::DataPtr { offset: o2 }) => {
                 RegType::DataPtr { offset: o1.widen(*o2) }
+            }
+            (RegType::MapPtr { fd: f1, offset: o1 }, RegType::MapPtr { fd: f2, offset: o2 })
+                if f1 == f2 =>
+            {
+                RegType::MapPtr { fd: *f1, offset: o1.widen(*o2) }
             }
             (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
                 RegType::MutDataPtr { offset: o1.widen(*o2) }
@@ -936,10 +945,10 @@ mod tests {
 
     #[test]
     fn map_ptr_join() {
-        let a = RegType::MapPtr { fd: 1 };
-        let b = RegType::MapPtr { fd: 1 };
-        assert_eq!(RegType::join(&a, &b), RegType::MapPtr { fd: 1 });
-        let c = RegType::MapPtr { fd: 2 };
+        let a = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        let b = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        assert_eq!(RegType::join(&a, &b), RegType::MapPtr { fd: 1, offset: Range::exact(0) });
+        let c = RegType::MapPtr { fd: 2, offset: Range::exact(0) };
         assert_eq!(RegType::join(&a, &c), RegType::Scalar(Range::Top));
         assert_eq!(
             RegType::join(&a, &RegType::Scalar(Range::exact(0))),
@@ -948,15 +957,41 @@ mod tests {
     }
 
     #[test]
+    fn map_ptr_join_widens_offsets() {
+        // Same-fd joins union the proven ranges; widening extends a
+        // loop-carried index the same way packet offsets widen.
+        let a = RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: 3 } };
+        let b = RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 2, hi: 5 } };
+        assert_eq!(
+            RegType::join(&a, &b),
+            RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: 5 } }
+        );
+        // A loop-carried index widens its upper bound instead of
+        // collapsing (same rule as packet offsets).
+        let mut s1 = VerifierState::initial();
+        s1.regs[1] = RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: 3 } };
+        let mut s2 = VerifierState::initial();
+        s2.regs[1] = RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: 4 } };
+        let w = VerifierState::widen(&s1, &s2);
+        assert_eq!(
+            w.regs[1],
+            RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: i64::MAX } }
+        );
+    }
+
+    #[test]
     fn maybe_map_ptr_join() {
         // Nullable lookup results weaken correctly at merges: a proven
         // pointer joined with a possibly-null one stays possibly-null.
         let maybe = RegType::MaybeMapPtr { fd: 1 };
-        let proven = RegType::MapPtr { fd: 1 };
+        let proven = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         assert_eq!(RegType::join(&maybe, &maybe), RegType::MaybeMapPtr { fd: 1 });
         assert_eq!(RegType::join(&proven, &maybe), RegType::MaybeMapPtr { fd: 1 });
         assert_eq!(RegType::join(&maybe, &proven), RegType::MaybeMapPtr { fd: 1 });
-        assert_eq!(RegType::join(&maybe, &RegType::MapPtr { fd: 2 }), RegType::Scalar(Range::Top));
+        assert_eq!(
+            RegType::join(&maybe, &RegType::MapPtr { fd: 2, offset: Range::exact(0) }),
+            RegType::Scalar(Range::Top)
+        );
         assert_eq!(
             RegType::join(&maybe, &RegType::Scalar(Range::exact(0))),
             RegType::Scalar(Range::Top)
