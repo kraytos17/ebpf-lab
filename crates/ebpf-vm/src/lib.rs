@@ -186,10 +186,11 @@ impl HelperRegistry {
     /// (`bpf_map_lookup_elem` = 1, `bpf_map_update_elem` = 2,
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
-    /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8).
-    /// Time and randomness are deterministic (a per-`Vm` tick and a
-    /// fixed-seed xorshift), so runs are reproducible and agree across
-    /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
+    /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
+    /// `bpf_redirect` = 23). Time and randomness are deterministic (a
+    /// per-`Vm` tick and a fixed-seed xorshift), so runs are
+    /// reproducible and agree across optimization. Ids follow the
+    /// kernel uapi table (`linux/bpf.h`).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -201,6 +202,7 @@ impl HelperRegistry {
         r.insert(7, helper_get_prandom_u32);
         r.insert(8, helper_get_smp_processor_id);
         r.insert(12, helper_tail_call);
+        r.insert(23, helper_bpf_redirect);
         r
     }
 
@@ -379,6 +381,15 @@ fn helper_trace_printk(vm: &mut Vm) -> StepResult {
 /// matching the verifier's exact-0 range.
 fn helper_get_smp_processor_id(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = 0;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_redirect` (func 23): no interfaces in the lab — any
+/// ifindex/flags succeed with `XDP_REDIRECT`, matching the verifier's
+/// exact-4 range. Arguments are ignored (never read).
+fn helper_bpf_redirect(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = 4;
     vm.pc += 1;
     StepResult::Continue
 }
@@ -1419,6 +1430,14 @@ mod tests {
     fn printk_returns_zero_silently() {
         let prog = [w(0x85, 0, 0, 0, 6), w(0x95, 0, 0, 0, 0)];
         assert_eq!(run_builtins(&prog), Ok(0));
+    }
+
+    #[test]
+    fn redirect_returns_xdp_redirect() {
+        // `call 23; exit` on zeroed regs yields 4: arguments are ignored,
+        // and the lab has no interfaces, so every redirect succeeds.
+        let prog = [w(0x85, 0, 0, 0, 23), w(0x95, 0, 0, 0, 0)];
+        assert_eq!(run_builtins(&prog), Ok(4));
     }
 
     #[test]

@@ -146,6 +146,24 @@ fn verify_and_run_tail_call() {
 }
 
 #[test]
+fn disasm_verify_run_xdp_redirect() {
+    // No packet, no maps: the helper touches neither. `xdp` renders the
+    // redirect disposition the exit code already encodes.
+    let out = run_ok(&["disasm", &fixture("redirect.o").to_string_lossy()]);
+    assert!(out.contains("call 23"), "out: {out}");
+    let out = run_ok(&["verify", &fixture("redirect.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("redirect.o").to_string_lossy()]);
+    assert!(out.contains("exit: 4"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("redirect.o").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+    ]);
+    assert!(out.contains("xdp: XDP_REDIRECT (4)"), "out: {out}");
+}
+
+#[test]
 fn run_reports_exit_code() {
     let out = run_ok(&["run", &fixture("arith.bin").to_string_lossy()]);
     assert!(out.contains("exit: 30"), "out: {out}");

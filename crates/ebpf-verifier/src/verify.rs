@@ -216,6 +216,20 @@ impl HelperSignature for SmpProcessorId {
     }
 }
 
+/// `bpf_redirect` (func 23): the lab models no interfaces, so any
+/// ifindex succeeds with `XDP_REDIRECT` (4) — the tightest range, and
+/// exactly what the VM runs. Arguments are ignored, so no register
+/// initialization is required (rejecting unread registers would be
+/// false strictness).
+#[derive(Debug, Clone, Copy)]
+pub struct Redirect;
+
+impl HelperSignature for Redirect {
+    fn effect(&self, _state: &VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+        Ok(RegType::Scalar(Range::exact(4)))
+    }
+}
+
 /// `bpf_ktime_get_ns` (func 5): monotonic nanoseconds, unbounded above.
 #[derive(Debug, Clone, Copy)]
 pub struct KtimeNs;
@@ -444,6 +458,7 @@ impl HelperSignatureRegistry {
         static KTIME: KtimeNs = KtimeNs;
         static PRINTK: TracePrintk = TracePrintk;
         static SMP: SmpProcessorId = SmpProcessorId;
+        static REDIRECT: Redirect = Redirect;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -457,6 +472,7 @@ impl HelperSignatureRegistry {
             5 => Some(&KTIME),
             6 => Some(&PRINTK),
             8 => Some(&SMP),
+            23 => Some(&REDIRECT),
             _ => None,
         }
     }
@@ -2575,15 +2591,29 @@ mod tests {
 
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
-    /// is 8. The stale 43 stays dead so a typo'd id cannot silently
-    /// revive the old numbering.
+    /// is 8, redirect is 23. The stale 43 stays dead so a typo'd id
+    /// cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 12] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 12, 23] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
+    }
+
+    /// Redirect transfer: exact `XDP_REDIRECT` with no register
+    /// requirements — the machine ignores the arguments, so even a bare
+    /// initial state (no packet, no maps, uninitialized regs) verifies.
+    #[test]
+    fn redirect_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut state = VerifierState::initial();
+        let call = Insn::Call { func: 23 };
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(4)));
     }
 
     /// Writable-pointer transfer coverage: linked immediates classify by
