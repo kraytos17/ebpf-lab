@@ -509,6 +509,31 @@ fn verify_run_map_cmp_reg_index() {
 }
 
 #[test]
+fn disasm_verify_xdp_map_pkt_key_access() {
+    // Packet-keyed lookup: the narrowed `[0,3]` index builds a
+    // packet key in place, and the array byte exits 42.
+    let out = run_ok(&["disasm", &fixture("map_pkt_key_access.bin").to_string_lossy()]);
+    assert!(out.contains("add r2, r3"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--packet-len",
+        "54",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_pkt_key_access.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("map_pkt_key_access.bin").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+    ]);
+    assert!(out.contains("XDP_UNKNOWN(42)"), "out: {out}");
+}
+
+#[test]
 fn verify_maps_guarded_value_access() {
     let out = run_ok(&[
         "verify",

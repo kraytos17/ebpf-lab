@@ -692,23 +692,129 @@ fn map_desc(state: &VerifierState, fd: i64) -> Option<&MapDesc> {
     usize::try_from(fd).ok().and_then(|i| state.maps.get(i)).and_then(Option::as_ref)
 }
 
-/// Validate a map key/value pointer: it must be a stack pointer whose
-/// `size` bytes are all initialized.
-///
-/// Mirrors the [`Insn::Load`] path: the VM reads these bytes unconditionally
-/// (faulting on unwritten stack), so the verifier must prove readability
-/// or reject. Non-stack pointers reject conservatively (the VM would serve
-/// scratch reads, but narrowing key pointers that way is future work —
-/// reject is the sound direction for the accept-implies-safe oracle).
-fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Result<(), VerifyError> {
-    ensure_stack_ptr(state, r, pc)?;
-    let base_off = state.regs[r.index()].stack_offset().unwrap_or(0);
-    let width = u8::try_from(size).map_err(|_| VerifyError::StackOverflow { pc })?;
-    let (start, lo, hi) = byte_range(base_off, 0, width, pc)?;
-    if !state.stack_range_init(lo, hi) {
-        return Err(VerifyError::UninitStackRead { pc, offset: start });
+/// Prove a `[lo, hi + size)` span lies inside `len` bytes, returning the
+/// clamped report offset and the end. Fails closed on negative starts and
+/// overflowing or past-the-end spans (mirrors `map_span_bounds` without
+/// the map descriptor coupling).
+fn span_in(lo: i64, hi: i64, size: usize, len: usize) -> Result<(i32, usize), i32> {
+    let report = || i32::try_from(lo).unwrap_or(if lo < 0 { i32::MIN } else { i32::MAX });
+    if lo < 0 {
+        return Err(report());
     }
-    Ok(())
+    let width = i64::try_from(size).map_err(|_| report())?;
+    let end = usize::try_from(hi.checked_add(width).ok_or_else(report)?).map_err(|_| report())?;
+    if end > len {
+        return Err(report());
+    }
+    Ok((report(), end))
+}
+
+/// Validate a map key/value pointer: its `size` bytes must be readable
+/// from its region.
+///
+/// Stack pointers additionally prove per-byte initialization (only
+/// stack tracks that); packet, staged-data, and map-value bytes are
+/// fully initialized by construction, so region containment suffices
+/// there. The VM reads key bytes from any region
+/// (`read_guest_bytes`), so a region pointer verifies exactly when
+/// its span fits. Everything else keeps the [`ensure_stack_ptr`]
+/// errors (nullability still rejects at key position — only
+/// dereference refines it away).
+fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Result<(), VerifyError> {
+    let width = u8::try_from(size).map_err(|_| VerifyError::StackOverflow { pc })?;
+    match state.regs[r.index()].clone() {
+        RegType::StackPtr { .. } => {
+            ensure_stack_ptr(state, r, pc)?;
+            let base_off = state.regs[r.index()].stack_offset().unwrap_or(0);
+            let (start, lo, hi) = byte_range(base_off, 0, width, pc)?;
+            if !state.stack_range_init(lo, hi) {
+                return Err(VerifyError::UninitStackRead { pc, offset: start });
+            }
+            Ok(())
+        }
+        RegType::PacketPtr { offset } => {
+            let Some(len) = state.packet_len else {
+                return Err(VerifyError::NoPacketContext { pc });
+            };
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::PacketOutOfBounds {
+                    pc,
+                    offset: i32::MAX,
+                    size: width,
+                    packet_len: len,
+                });
+            };
+            span_in(lo, hi, size, len).map_err(|off| VerifyError::PacketOutOfBounds {
+                pc,
+                offset: off,
+                size: width,
+                packet_len: len,
+            })?;
+            Ok(())
+        }
+        RegType::DataPtr { offset } => {
+            let Some(len) = state.data_len else {
+                return Err(VerifyError::NoDataContext { pc });
+            };
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::DataOutOfBounds {
+                    pc,
+                    offset: i32::MAX,
+                    size: width,
+                    data_len: len,
+                });
+            };
+            span_in(lo, hi, size, len).map_err(|off| VerifyError::DataOutOfBounds {
+                pc,
+                offset: off,
+                size: width,
+                data_len: len,
+            })?;
+            Ok(())
+        }
+        RegType::MutDataPtr { offset } => {
+            let Some(len) = state.writable_data_len else {
+                return Err(VerifyError::NoDataContext { pc });
+            };
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::DataOutOfBounds {
+                    pc,
+                    offset: i32::MAX,
+                    size: width,
+                    data_len: len,
+                });
+            };
+            span_in(lo, hi, size, len).map_err(|off| VerifyError::DataOutOfBounds {
+                pc,
+                offset: off,
+                size: width,
+                data_len: len,
+            })?;
+            Ok(())
+        }
+        RegType::MapPtr { fd, offset } => {
+            let Some(desc) = map_desc(state, fd) else {
+                return Err(VerifyError::BadMapFd { pc, fd });
+            };
+            // Huge key sizes fail closed (the span overflows everything).
+            let extra = i64::try_from(size).unwrap_or(i64::MAX);
+            // Scratch values share the map span proof (whole-span and
+            // member checks included); the value image is fully
+            // initialized, so no init tracking.
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::MapValueOutOfBounds {
+                    pc,
+                    fd,
+                    offset: i32::MAX,
+                    size: width,
+                    value_size: desc.value_size,
+                });
+            };
+            let _ = map_span_bounds(desc, fd, lo, hi, extra, width, pc)?;
+            Ok(())
+        }
+        _ => ensure_stack_ptr(state, r, pc),
+    }
 }
 
 /// `bpf_map_lookup_elem` (func 1): `r1` = fd, `r2` = key pointer.
@@ -3616,6 +3722,98 @@ mod tests {
         fuzzy.regs[3] = RegType::Scalar(Range::exact(0));
         super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap();
         assert_eq!(fuzzy.regs[0], RegType::Scalar(Range::exact(4)));
+    }
+
+    /// Non-stack map keys: packet, staged-data, and scratch bases
+    /// verify exactly when their span fits the region; every other
+    /// shape keeps its existing error.
+    #[test]
+    fn map_ptr_key_regions() {
+        let desc = || ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: None,
+        };
+        // Stack path unchanged: uninitialized bytes still reject.
+        let mut plain = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        plain.regs[2] = RegType::StackPtr { offset: -8 };
+        assert!(matches!(
+            super::check_map_ptr(&plain, Reg(2), 4, 0),
+            Err(VerifyError::UninitStackRead { .. })
+        ));
+        // Packet base: in-bounds accepts, past-the-end and missing
+        // packet reject with the packet errors.
+        let mut pkt = VerifierState::initial_xdp(Some(64), vec![None, Some(desc())]);
+        pkt.regs[2] = RegType::PacketPtr { offset: Range::Interval { lo: 0, hi: 4 } };
+        super::check_map_ptr(&pkt, Reg(2), 4, 0).unwrap();
+        let mut pkt_oob = VerifierState::initial_xdp(Some(64), vec![None, Some(desc())]);
+        pkt_oob.regs[2] = RegType::PacketPtr { offset: Range::Interval { lo: 60, hi: 61 } };
+        assert_eq!(
+            super::check_map_ptr(&pkt_oob, Reg(2), 4, 0).unwrap_err(),
+            VerifyError::PacketOutOfBounds { pc: 0, offset: 60, size: 4, packet_len: 64 }
+        );
+        let mut no_pkt = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        no_pkt.regs[2] = RegType::PacketPtr { offset: Range::exact(0) };
+        assert!(matches!(
+            super::check_map_ptr(&no_pkt, Reg(2), 4, 0),
+            Err(VerifyError::NoPacketContext { .. })
+        ));
+        // Staged-data base: in-bounds accepts, missing data and
+        // overrun reject with the data errors.
+        let mut data = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        data.data_len = Some(64);
+        data.regs[2] = RegType::DataPtr { offset: Range::Interval { lo: 0, hi: 4 } };
+        super::check_map_ptr(&data, Reg(2), 4, 0).unwrap();
+        let mut no_data = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        no_data.regs[2] = RegType::DataPtr { offset: Range::exact(0) };
+        assert!(matches!(
+            super::check_map_ptr(&no_data, Reg(2), 4, 0),
+            Err(VerifyError::NoDataContext { .. })
+        ));
+        let mut data_oob = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        data_oob.data_len = Some(64);
+        data_oob.regs[2] = RegType::DataPtr { offset: Range::exact(61) };
+        assert!(matches!(
+            super::check_map_ptr(&data_oob, Reg(2), 4, 0),
+            Err(VerifyError::DataOutOfBounds { .. })
+        ));
+        // Scratch base (a proven map value): in-bounds accepts
+        // against the value size, past-the-value rejects.
+        let mut scratch = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        scratch.regs[2] = RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: 4 } };
+        super::check_map_ptr(&scratch, Reg(2), 4, 0).unwrap();
+        let mut scratch_oob = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        scratch_oob.regs[2] = RegType::MapPtr { fd: 1, offset: Range::exact(8) };
+        assert!(matches!(
+            super::check_map_ptr(&scratch_oob, Reg(2), 4, 0),
+            Err(VerifyError::MapValueOutOfBounds { .. })
+        ));
+        // Everything else keeps its existing error: scalars and the
+        // context pointer are type mismatches, nullable pointers
+        // stay nullable, uninitialized stays uninitialized.
+        let mut other = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        other.regs[2] = RegType::Scalar(Range::exact(1));
+        assert!(matches!(
+            super::check_map_ptr(&other, Reg(2), 4, 0),
+            Err(VerifyError::TypeMismatch { .. })
+        ));
+        let mut null = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        null.regs[2] = RegType::MaybeMapPtr { fd: 1 };
+        assert!(matches!(
+            super::check_map_ptr(&null, Reg(2), 4, 0),
+            Err(VerifyError::TypeMismatch { .. })
+        ));
+        let mut uninit = VerifierState::initial_with_maps(vec![None, Some(desc())]);
+        uninit.regs[2] = RegType::NotInit;
+        assert!(matches!(
+            super::check_map_ptr(&uninit, Reg(2), 4, 0),
+            Err(VerifyError::UninitRegister { .. })
+        ));
     }
 
     /// Map-pointer arithmetic: `Mov` copies fd and offset whole, and
