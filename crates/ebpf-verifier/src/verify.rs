@@ -1966,12 +1966,12 @@ fn alu_transfer(
 
     let result = match op {
         AluOp::Add => lhs + rhs,
+        AluOp::Sub => lhs - rhs,
+        AluOp::Mul => lhs * rhs,
         // Widened: division/modulo by zero yields zero at runtime
         // (no trap), so any divisor range is accepted; negation
         // and byte-swap likewise produce some unknown value.
-        AluOp::Sub | AluOp::Mul | AluOp::Div | AluOp::Mod | AluOp::Neg | AluOp::End(_) => {
-            Range::Top
-        }
+        AluOp::Div | AluOp::Mod | AluOp::Neg | AluOp::End(_) => Range::Top,
         AluOp::Or => lhs | rhs,
         AluOp::And => lhs & rhs,
         AluOp::Xor => lhs ^ rhs,
@@ -3487,6 +3487,39 @@ mod tests {
         fuzzy.regs[2] = RegType::Scalar(Range::Top);
         super::check_and_transfer(0, &add, &mut fuzzy, helpers).unwrap();
         assert_eq!(fuzzy.regs[3], RegType::Scalar(Range::Top));
+    }
+
+    /// Generic `Sub`/`Mul` transfer: interval operands compose
+    /// through the lattice operators (`[0,1] * exact(2)` widens to
+    /// `[0,2]`); `Div` on the same inputs stays `Top`, locking the
+    /// precision boundary — division needs its own zero-guard
+    /// reasoning and is not this slice.
+    #[test]
+    fn generic_sub_mul_intervals() {
+        use ebpf_isa::insn::{AluOp, Insn, Operand};
+        use ebpf_isa::{Reg, Width};
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mul =
+            Insn::Alu { width: Width::B64, op: AluOp::Mul, dst: Reg(3), src: Operand::Imm(2) };
+        // `[0,1] * exact(2)` yields `[0,2]`.
+        let mut state = VerifierState::initial();
+        state.regs[3] = RegType::Scalar(Range::Interval { lo: 0, hi: 1 });
+        super::check_and_transfer(0, &mul, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[3], RegType::Scalar(Range::Interval { lo: 0, hi: 2 }));
+        // `[10,20] - [1,5]` yields `[5,19]`.
+        let sub =
+            Insn::Alu { width: Width::B64, op: AluOp::Sub, dst: Reg(3), src: Operand::Reg(Reg(2)) };
+        let mut down = VerifierState::initial();
+        down.regs[3] = RegType::Scalar(Range::Interval { lo: 10, hi: 20 });
+        down.regs[2] = RegType::Scalar(Range::Interval { lo: 1, hi: 5 });
+        super::check_and_transfer(0, &sub, &mut down, helpers).unwrap();
+        assert_eq!(down.regs[3], RegType::Scalar(Range::Interval { lo: 5, hi: 19 }));
+        // `Div` on the same inputs stays `Top`.
+        let div =
+            Insn::Alu { width: Width::B64, op: AluOp::Div, dst: Reg(3), src: Operand::Imm(2) };
+        super::check_and_transfer(0, &div, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[3], RegType::Scalar(Range::Top));
     }
 
     /// Redirect-neigh transfer: scalar ifindex plus exact-0

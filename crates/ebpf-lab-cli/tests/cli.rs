@@ -465,6 +465,28 @@ fn verify_run_map_ranged_value_access() {
 }
 
 #[test]
+fn verify_run_map_stride_value_access() {
+    // Strided index into a map value: the `[0,1]` index times the
+    // imm stride `*2` stays `[0,2]`, and the byte load exits 42.
+    let out = run_ok(&["disasm", &fixture("map_stride_value_access.bin").to_string_lossy()]);
+    assert!(out.contains("mul r3, 2"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_stride_value_access.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_stride_value_access.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("exit: 42"), "out: {out}");
+}
+
+#[test]
 fn verify_maps_guarded_value_access() {
     let out = run_ok(&[
         "verify",

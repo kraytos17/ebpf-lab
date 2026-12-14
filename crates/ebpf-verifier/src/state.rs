@@ -156,6 +156,35 @@ impl std::ops::Sub for Range {
     }
 }
 
+impl std::ops::Mul for Range {
+    type Output = Self;
+
+    /// Sound interval multiplication: the image of a product of
+    /// intervals under multiplication is an interval, so the four
+    /// corner products suffice. Overflow degrades to `Top`, matching
+    /// [`Add`](std::ops::Add).
+    fn mul(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
+            (Self::Top, _) | (_, Self::Top) => Self::Top,
+            (Self::Interval { lo: l1, hi: h1 }, Self::Interval { lo: l2, hi: h2 }) => {
+                let corners = [
+                    l1.checked_mul(l2),
+                    l1.checked_mul(h2),
+                    h1.checked_mul(l2),
+                    h1.checked_mul(h2),
+                ];
+                match corners {
+                    [Some(a), Some(b), Some(c), Some(d)] => {
+                        Self::Interval { lo: a.min(b).min(c).min(d), hi: a.max(b).max(c).max(d) }
+                    }
+                    _ => Self::Top,
+                }
+            }
+        }
+    }
+}
+
 impl std::ops::BitAnd for Range {
     type Output = Self;
 
@@ -819,6 +848,25 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn mul_sound(
+            x in -1000i64..1000, dx in 0i64..100,
+            y in -1000i64..1000, dy in 0i64..100,
+        ) {
+            let a = Range::Interval { lo: x - dx, hi: x + dx };
+            let b = Range::Interval { lo: y - dy, hi: y + dy };
+            let r = a * b;
+            // Every corner product that exists must be contained in the result.
+            // (Bilinearity makes corners sufficient: the image of a product
+            // of intervals under multiplication is an interval.)
+            for (u, v) in [(x - dx, y - dy), (x - dx, y + dy), (x + dx, y - dy), (x + dx, y + dy)]
+            {
+                if let Some(s) = u.checked_mul(v) {
+                    prop_assert!(contains(r, s), "{a:?} * {b:?} lost {s}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -874,6 +922,27 @@ mod tests {
         let a = Range::Interval { lo: i64::MIN, hi: i64::MIN };
         let b = Range::Interval { lo: 1, hi: 1 };
         assert_eq!(a - b, Range::Top);
+    }
+
+    #[test]
+    fn range_mul_sound() {
+        let a = Range::Interval { lo: 2, hi: 3 };
+        let b = Range::Interval { lo: 10, hi: 20 };
+        assert_eq!(a * b, Range::Interval { lo: 20, hi: 60 });
+        let c = Range::Interval { lo: -2, hi: 1 };
+        assert_eq!(c * b, Range::Interval { lo: -40, hi: 20 });
+        let z = Range::exact(0);
+        assert_eq!(z * b, Range::exact(0));
+    }
+
+    #[test]
+    fn range_mul_overflow() {
+        let a = Range::Interval { lo: i64::MIN, hi: i64::MIN };
+        let b = Range::Interval { lo: -1, hi: -1 };
+        assert_eq!(a * b, Range::Top);
+        let c = Range::Interval { lo: i64::MAX, hi: i64::MAX };
+        let d = Range::Interval { lo: 2, hi: 2 };
+        assert_eq!(c * d, Range::Top);
     }
 
     #[test]

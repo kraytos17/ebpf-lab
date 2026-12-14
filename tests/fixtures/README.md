@@ -11,7 +11,7 @@ staged *from* these files by `fuzz/build.rs`; fixtures are its upstream
 (`*.bin` only — the `.o` files are excluded, they need the ELF loader rather than
 the raw decoder).
 
-## The sixty-two programs
+## The sixty-three programs
 
 | File | Slots | Program | Exit | Exercises |
 |---|---|---|---|---|
