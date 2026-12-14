@@ -487,6 +487,28 @@ fn verify_run_map_stride_value_access() {
 }
 
 #[test]
+fn verify_run_map_cmp_reg_index() {
+    // Reg-reg comparison narrows the index: `r4 < r5` takes the
+    // `[0,7]` index down to `[0,3]`, and the byte load exits 42.
+    let out = run_ok(&["disasm", &fixture("map_cmp_reg_index.bin").to_string_lossy()]);
+    assert!(out.contains("jge r4, r5"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_cmp_reg_index.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "run",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("map_cmp_reg_index.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("exit: 42"), "out: {out}");
+}
+
+#[test]
 fn verify_maps_guarded_value_access() {
     let out = run_ok(&[
         "verify",

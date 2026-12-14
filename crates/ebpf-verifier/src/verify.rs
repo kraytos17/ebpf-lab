@@ -1684,6 +1684,116 @@ fn refine_edge(
     }
     if let Some((op, dst, src)) = last_jump_reg {
         refine_packet_edge(out, op, dst, src, taken);
+        refine_scalar_edge(out, op, dst, src, taken);
+    }
+}
+
+/// Refine a scalar-vs-scalar comparison `dst op src` where both sides
+/// are `Scalar(Interval)`.
+///
+/// `Eq` taken (and `Ne` untaken, normalized the same way) meets both
+/// sides with each other; order ops clamp ends with `checked`
+/// arithmetic (`None` empties that edge to `Bottom`, which the
+/// existing dead-edge handling already consumes). Anything else —
+/// non-interval sides, negative intervals under order ops (unsigned
+/// `u64` ordering diverges from `i64` below zero, so narrowing is
+/// all-or-nothing), signed twins, inexpressible ops — leaves the
+/// state unchanged (sound imprecision).
+fn refine_scalar_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, taken: bool) {
+    // `Gt`/`Ge` swap into `Lt`/`Le` (the rules below write to the
+    // swapped roles, so swapping back is implicit); `Set` and the
+    // non-comparison jumps have no swap and stay no-ops.
+    let (op, dst, src) = match op {
+        JumpOp::Gt | JumpOp::Ge => {
+            let Some(swapped) = swap_op(op) else {
+                return;
+            };
+            (swapped, src, dst)
+        }
+        _ => (op, dst, src),
+    };
+    // Normalize `Ne` to its `Eq` complement, mirroring `refine_reg`.
+    let (op, taken) = match (op, taken) {
+        (JumpOp::Ne, taken) => (JumpOp::Eq, !taken),
+        other => other,
+    };
+    let dst_ty = out.regs[dst.index()].clone();
+    let src_ty = out.regs[src.index()].clone();
+    let (dlo, dhi, slo, shi) = match (&dst_ty, &src_ty) {
+        (
+            RegType::Scalar(Range::Interval { lo: dlo, hi: dhi }),
+            RegType::Scalar(Range::Interval { lo: slo, hi: shi }),
+        ) => (*dlo, *dhi, *slo, *shi),
+        _ => return,
+    };
+    match op {
+        JumpOp::Eq => {
+            // Disequality is inexpressible in intervals; equality
+            // meets both sides (exactness propagates when one side
+            // is exact).
+            if !taken {
+                return;
+            }
+            let m = Range::Interval { lo: dlo, hi: dhi }.meet(Range::Interval { lo: slo, hi: shi });
+            out.regs[dst.index()] = RegType::Scalar(m);
+            out.regs[src.index()] = RegType::Scalar(m);
+        }
+        JumpOp::Lt | JumpOp::Le => {
+            // Unsigned order only: a negative side makes the whole
+            // edge a no-op (partial narrowing would keep values the
+            // unsigned comparison already ruled out).
+            if dlo < 0 || slo < 0 {
+                return;
+            }
+            if taken {
+                // `dst < src`: `dst` ends below `src.hi`,
+                // `src` starts above `dst.lo`.
+                let (d_cap, s_floor) = if matches!(op, JumpOp::Lt) {
+                    let Some(hi) = shi.checked_sub(1) else {
+                        out.regs[dst.index()] = RegType::Scalar(Range::Bottom);
+                        return;
+                    };
+                    let Some(lo) = dlo.checked_add(1) else {
+                        out.regs[src.index()] = RegType::Scalar(Range::Bottom);
+                        return;
+                    };
+                    (hi, lo)
+                } else {
+                    (shi, dlo)
+                };
+                let d = Range::Interval { lo: dlo, hi: dhi }
+                    .meet(Range::Interval { lo: i64::MIN, hi: d_cap });
+                let s = Range::Interval { lo: slo, hi: shi }
+                    .meet(Range::Interval { lo: s_floor, hi: i64::MAX });
+                out.regs[dst.index()] = RegType::Scalar(d);
+                out.regs[src.index()] = RegType::Scalar(s);
+            } else {
+                // `dst >= src`: `dst` starts at or above `src.lo`,
+                // `src` ends at or below `dst.hi`. Dually for `Le`
+                // untaken (`dst > src`), whose `+1`/`-1` can empty
+                // the edge.
+                let (d_floor, s_cap) = if matches!(op, JumpOp::Lt) {
+                    (slo, dhi)
+                } else {
+                    let Some(lo) = slo.checked_add(1) else {
+                        out.regs[dst.index()] = RegType::Scalar(Range::Bottom);
+                        return;
+                    };
+                    let Some(hi) = dhi.checked_sub(1) else {
+                        out.regs[src.index()] = RegType::Scalar(Range::Bottom);
+                        return;
+                    };
+                    (lo, hi)
+                };
+                let d = Range::Interval { lo: dlo, hi: dhi }
+                    .meet(Range::Interval { lo: d_floor, hi: i64::MAX });
+                let s = Range::Interval { lo: slo, hi: shi }
+                    .meet(Range::Interval { lo: i64::MIN, hi: s_cap });
+                out.regs[dst.index()] = RegType::Scalar(d);
+                out.regs[src.index()] = RegType::Scalar(s);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2724,7 +2834,7 @@ mod tests {
 
     use ebpf_isa::insn::{AluOp, JumpOp, Reg};
 
-    use super::{refine_packet_edge, refine_reg, swap_op};
+    use super::{refine_packet_edge, refine_reg, refine_scalar_edge, swap_op};
     use crate::VerifyError;
     use crate::state::{Range, RegType, VerifierState};
     use std::assert_matches;
@@ -2749,6 +2859,21 @@ mod tests {
         out.regs[2] = dst_ty.clone();
         out.regs[3] = src_ty.clone();
         refine_packet_edge(&mut out, op, Reg(2), Reg(3), taken);
+        (out.regs[2].clone(), out.regs[3].clone())
+    }
+
+    /// Scalar edge the way `verify` does: `out` holds both registers
+    /// at block exit; the compared pair is `(dst, src)`.
+    fn scalar_edge(
+        dst_ty: &RegType,
+        src_ty: &RegType,
+        op: JumpOp,
+        taken: bool,
+    ) -> (RegType, RegType) {
+        let mut out = VerifierState::initial_xdp(Some(64), Vec::new());
+        out.regs[2] = dst_ty.clone();
+        out.regs[3] = src_ty.clone();
+        refine_scalar_edge(&mut out, op, Reg(2), Reg(3), taken);
         (out.regs[2].clone(), out.regs[3].clone())
     }
 
@@ -2978,6 +3103,59 @@ mod tests {
         let fuzzy = RegType::Scalar(Range::Interval { lo: base, hi: base + 128 });
         let (untouched, _) = packet_edge(&pkt, &fuzzy, JumpOp::Gt, false);
         assert_eq!(untouched, pkt);
+    }
+
+    /// Scalar-vs-scalar reg-reg refinement: `Eq` meets, order ops
+    /// clamp both ends, and inexpressible shapes are identities.
+    #[test]
+    fn refine_scalar_edge_narrows_intervals() {
+        let wide = || RegType::Scalar(Range::Interval { lo: 0, hi: 10 });
+        let narrow = || RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
+        // `Eq` taken meets both sides; untaken is an identity.
+        let (met_dst, met_src) =
+            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Eq, true);
+        assert_eq!(met_dst, RegType::Scalar(Range::exact(5)));
+        assert_eq!(met_src, RegType::Scalar(Range::exact(5)));
+        let (same_dst, same_src) = scalar_edge(&wide(), &narrow(), JumpOp::Eq, false);
+        assert_eq!((same_dst, same_src), (wide(), narrow()));
+        // `Ne` taken is an identity; untaken meets like `Eq` taken.
+        let (ne_dst, ne_src) = scalar_edge(&wide(), &narrow(), JumpOp::Ne, true);
+        assert_eq!((ne_dst, ne_src), (wide(), narrow()));
+        let (ne_met, _) =
+            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Ne, false);
+        assert_eq!(ne_met, RegType::Scalar(Range::exact(5)));
+        // `Lt` taken clamps both ends; untaken is the dual.
+        let (lt_dst, lt_src) = scalar_edge(&wide(), &narrow(), JumpOp::Lt, true);
+        assert_eq!(lt_dst, RegType::Scalar(Range::Interval { lo: 0, hi: 6 }));
+        assert_eq!(lt_src, RegType::Scalar(Range::Interval { lo: 1, hi: 7 }));
+        let (dual_dst, dual_src) = scalar_edge(
+            &RegType::Scalar(Range::Interval { lo: 2, hi: 9 }),
+            &narrow(),
+            JumpOp::Lt,
+            false,
+        );
+        assert_eq!(dual_dst, RegType::Scalar(Range::Interval { lo: 2, hi: 9 }));
+        assert_eq!(dual_src, RegType::Scalar(Range::Interval { lo: 0, hi: 7 }));
+        // `Gt` swaps into `Lt`.
+        let four = RegType::Scalar(Range::exact(4));
+        let (swap_dst, swap_src) = scalar_edge(&wide(), &four, JumpOp::Gt, true);
+        assert_eq!(swap_dst, RegType::Scalar(Range::Interval { lo: 5, hi: 10 }));
+        assert_eq!(swap_src, four);
+        // Negative sides make order edges identities (unsigned
+        // ordering diverges from `i64` below zero).
+        let neg = RegType::Scalar(Range::Interval { lo: -5, hi: 5 });
+        let (below_dst, below_src) = scalar_edge(&neg, &narrow(), JumpOp::Lt, true);
+        assert_eq!((below_dst, below_src), (neg, narrow()));
+        // `Top` and `Set` stay put.
+        let top = RegType::Scalar(Range::Top);
+        let (top_dst, top_src) = scalar_edge(&top, &narrow(), JumpOp::Lt, true);
+        assert_eq!((top_dst, top_src), (top, narrow()));
+        let (set_dst, set_src) = scalar_edge(&wide(), &narrow(), JumpOp::Set, true);
+        assert_eq!((set_dst, set_src), (wide(), narrow()));
+        // Underflow empties the taken edge.
+        let zero = RegType::Scalar(Range::exact(0));
+        let (empty, _) = scalar_edge(&zero, &zero, JumpOp::Lt, true);
+        assert_eq!(empty, RegType::Scalar(Range::Bottom));
     }
 
     /// Data-pointer transfer coverage: linked immediates, bounded loads,

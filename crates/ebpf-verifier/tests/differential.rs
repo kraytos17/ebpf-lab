@@ -452,6 +452,9 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
             .prop_map(|(dst, imm, off)| Raw { op: 0x45, dst, src: 0, off, imm }),
         1 => (arb_reg(), arb_reg(), -4i16..5)
             .prop_map(|(dst, src, off)| Raw { op: 0x4d, dst, src, off, imm: 0 }),
+        // Reg-reg `jeq`/`jgt`: cover the scalar meet and swap paths.
+        1 => (arb_reg(), arb_reg(), -4i16..5, prop_oneof![Just(0x1du8), Just(0x2du8)])
+            .prop_map(|(dst, src, off, op)| Raw { op, dst, src, off, imm: 0 }),
         1 => (arb_reg(), -4i32..5, -4i16..5)
             .prop_map(|(dst, imm, off)| Raw { op: 0x65, dst, src: 0, off, imm }),
         1 => (arb_reg(), -4i32..5, -4i16..5)
