@@ -726,6 +726,10 @@ impl VerifierState {
                 (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
                     RegType::MutDataPtr { offset: o1.widen(*o2) }
                 }
+                (
+                    RegType::MapPtr { fd: f1, offset: o1 },
+                    RegType::MapPtr { fd: f2, offset: o2 },
+                ) if f1 == f2 => RegType::MapPtr { fd: *f1, offset: o1.widen(*o2) },
                 _ => RegType::join(a, b),
             };
             if *a != next {
@@ -1098,6 +1102,27 @@ mod tests {
             w.regs[1],
             RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: i64::MAX } }
         );
+    }
+
+    #[test]
+    fn map_ptr_widen_assign_reaches_fixpoint() {
+        // Regression test: `widen_assign` once lacked the `MapPtr` arm,
+        // so same-fd offsets fell through to `join` and grew by the
+        // stride on every visit — the worklist never converged and the
+        // verifier hung on loop-carried map pointers (fuzz-found).
+        let mut stored = VerifierState::initial();
+        stored.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        let mut incoming = VerifierState::initial();
+        incoming.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(5) };
+        assert!(stored.widen_assign(&incoming));
+        assert_eq!(
+            stored.regs[1],
+            RegType::MapPtr { fd: 1, offset: Range::Interval { lo: 0, hi: i64::MAX } }
+        );
+        // A second application is a fixpoint: joining or widening the
+        // widened state changes nothing, so the worklist stops here.
+        assert!(!stored.widen_assign(&incoming));
+        assert!(!stored.widen_assign(&stored.clone()));
     }
 
     #[test]
