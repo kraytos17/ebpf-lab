@@ -92,14 +92,30 @@ impl Range {
     }
 
     /// Clamp to 32-bit range (for ALU32 zero-extension).
+    ///
+    /// Exact singletons compute directly; already-32-bit intervals
+    /// are the identity (no wrap possible below 2**32); spans at or
+    /// above 2**32 cover every low word, so the image is exactly the
+    /// full u32 range. Everything else widens to `Top`: the u64 image
+    /// of a negative span wraps the sign boundary, and endpoint
+    /// masking under-approximates there.
     #[must_use]
     pub const fn trunc32(self) -> Self {
         match self {
             Self::Bottom | Self::Top => self,
+            Self::Interval { lo, hi } if lo == hi => {
+                Self::exact((lo.cast_unsigned() & 0xFFFF_FFFF).cast_signed())
+            }
+            Self::Interval { lo, hi } if 0 <= lo && hi <= 0xFFFF_FFFF => Self::Interval { lo, hi },
             Self::Interval { lo, hi } => {
-                let lo = (lo.cast_unsigned() & 0xFFFF_FFFF).cast_signed();
-                let hi = (hi.cast_unsigned() & 0xFFFF_FFFF).cast_signed();
-                if lo <= hi { Self::Interval { lo, hi } } else { Self::Top }
+                // A span at or above 2**32 covers every low word, so
+                // the image is exactly the full u32 range (overflow
+                // means the span exceeds `i64`, hence 2**32).
+                let huge = match hi.checked_sub(lo) {
+                    Some(span) => span >= 0x1_0000_0000,
+                    None => true,
+                };
+                if huge { Self::Interval { lo: 0, hi: 0xFFFF_FFFF } } else { Self::Top }
             }
         }
     }
@@ -188,15 +204,20 @@ impl std::ops::Mul for Range {
 impl std::ops::BitAnd for Range {
     type Output = Self;
 
+    /// Widened to `Top`, except exact singletons which compute
+    /// directly: endpoint-wise `min`/`max` under-approximates because
+    /// middle values wrap past the endpoints
+    /// (`999 & 7 == 7` exceeds `[0 & 7, 1000 & 7]`), and the same
+    /// holds for `Or` by duality.
     fn bitand(self, other: Self) -> Self {
         match (self, other) {
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
-            (Self::Top, _) | (_, Self::Top) => Self::Top,
-            (Self::Interval { lo: l1, hi: h1 }, Self::Interval { lo: l2, hi: h2 }) => {
-                let lo = (l1.cast_unsigned() & l2.cast_unsigned()).cast_signed();
-                let hi = (h1.cast_unsigned() & h2.cast_unsigned()).cast_signed();
-                if lo <= hi { Self::Interval { lo, hi } } else { Self::Top }
+            (Self::Interval { lo: l1, hi: h1 }, Self::Interval { lo: l2, hi: h2 })
+                if l1 == h1 && l2 == h2 =>
+            {
+                Self::exact(l1 & l2)
             }
+            _ => Self::Top,
         }
     }
 }
@@ -204,15 +225,17 @@ impl std::ops::BitAnd for Range {
 impl std::ops::BitOr for Range {
     type Output = Self;
 
+    /// Widened to `Top`, except exact singletons which compute
+    /// directly: `Or` of overlapping intervals is not interval-shaped.
     fn bitor(self, other: Self) -> Self {
         match (self, other) {
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
-            (Self::Top, _) | (_, Self::Top) => Self::Top,
-            (Self::Interval { lo: l1, hi: h1 }, Self::Interval { lo: l2, hi: h2 }) => {
-                let lo = (l1.cast_unsigned() | l2.cast_unsigned()).cast_signed();
-                let hi = (h1.cast_unsigned() | h2.cast_unsigned()).cast_signed();
-                if lo <= hi { Self::Interval { lo, hi } } else { Self::Top }
+            (Self::Interval { lo: l1, hi: h1 }, Self::Interval { lo: l2, hi: h2 })
+                if l1 == h1 && l2 == h2 =>
+            {
+                Self::exact(l1 | l2)
             }
+            _ => Self::Top,
         }
     }
 }
@@ -995,6 +1018,35 @@ mod tests {
         assert_eq!(Range::exact(5).trunc32(), Range::exact(5));
         // High bits are masked away.
         assert_eq!(Range::exact(-1).trunc32(), Range::exact(0xFFFF_FFFF));
+        // A span at or above 2**32 covers every low word.
+        assert_eq!(
+            Range::Interval { lo: 0, hi: 0x1_0000_0000 }.trunc32(),
+            Range::Interval { lo: 0, hi: 0xFFFF_FFFF }
+        );
+        // Everything else widens: endpoint masking under-approximates
+        // once the u64 image can wrap a 2**32 boundary.
+        assert_eq!(Range::Interval { lo: -10, hi: -5 }.trunc32(), Range::Top);
+    }
+
+    #[test]
+    fn range_bitand_widens() {
+        // `999 & 7 == 7` is reachable but outside `[0&7, 1000&7]`,
+        // so overlapping intervals widen instead of masking endpoints.
+        assert_eq!(Range::Interval { lo: 0, hi: 1000 } & Range::exact(7), Range::Top);
+        assert_eq!(Range::Bottom & Range::exact(1), Range::Bottom);
+        assert_eq!(Range::exact(1) & Range::Top, Range::Top);
+    }
+
+    #[test]
+    fn range_bitor_widens() {
+        // `10 | 9 == 11` is reachable but outside `[9|9, 10|10]`,
+        // so overlapping intervals widen instead of masking endpoints.
+        assert_eq!(
+            Range::Interval { lo: 9, hi: 10 } | Range::Interval { lo: 9, hi: 10 },
+            Range::Top
+        );
+        assert_eq!(Range::Bottom | Range::exact(1), Range::Bottom);
+        assert_eq!(Range::exact(1) | Range::Top, Range::Top);
     }
 
     #[test]
