@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 
 use ebpf_cfg::{Cfg, EdgeKind};
-use ebpf_isa::insn::{AluOp, Insn, JumpOp, Operand, Reg};
+use ebpf_isa::insn::{AluOp, Insn, JumpOp, Operand, Reg, Width};
 use petgraph::algo::dominators::Dominators;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
@@ -436,7 +436,7 @@ fn infer_traversals(
     // Latch-conditioned first: the back-edge itself is conditional.
     // (An unconditional latch belongs to the header-conditioned shape
     // below — matching it here would misread `ja` as a condition.)
-    if let Insn::Jump { op, dst, src: Operand::Imm(k), .. } = latch_term
+    if let Insn::Jump { op, dst, src: Operand::Imm(k), width, .. } = latch_term
         && !matches!(op, JumpOp::Always)
     {
         for edge in cfg.graph.edges(desc.latch) {
@@ -450,7 +450,7 @@ fn infer_traversals(
                 insns,
                 snapshots,
                 desc,
-                LatchCond { op: *op, counter: *dst, bound: *k, back_taken },
+                LatchCond { op: *op, counter: *dst, bound: *k, width: *width, back_taken },
                 loops,
                 dom,
             );
@@ -464,7 +464,7 @@ fn infer_traversals(
 
     let header_bb = &cfg.graph[desc.header];
     let header_end = header_bb.end.0;
-    let Some(Insn::Jump { op, dst, src: Operand::Imm(k), .. }) =
+    let Some(Insn::Jump { op, dst, src: Operand::Imm(k), width, .. }) =
         header_end.checked_sub(1).and_then(|i| insns.get(i))
     else {
         return Err(unbounded(desc, header_bb.start.0, "unattributable header"));
@@ -480,7 +480,7 @@ fn infer_traversals(
             insns,
             snapshots,
             desc,
-            LatchCond { op: *op, counter: *dst, bound: *k, back_taken },
+            LatchCond { op: *op, counter: *dst, bound: *k, width: *width, back_taken },
             loops,
             dom,
         );
@@ -503,6 +503,7 @@ struct LatchCond {
     op: JumpOp,
     counter: Reg,
     bound: i32,
+    width: Width,
     back_taken: bool,
 }
 
@@ -515,9 +516,23 @@ fn trips_from_cond(
     loops: &[NaturalLoop],
     dom: &Dominators<NodeIndex>,
 ) -> Result<(usize, u64), VerifyError> {
-    let LatchCond { op, counter, bound: k, back_taken } = cond;
+    let LatchCond { op, counter, bound: k, width, back_taken } = cond;
     let cond_pc = cfg.graph[desc.latch].end.0.saturating_sub(1);
     let fail = |why: &str| unbounded_at(cond_pc, why);
+    // Signed 32-bit ordering wraps at 2**31, which the trip math below
+    // cannot express: fail closed, mirroring the `refine` rule.
+    if matches!(width, Width::B32)
+        && matches!(op, JumpOp::Slt | JumpOp::Sle | JumpOp::Sgt | JumpOp::Sge)
+    {
+        return Err(fail("signed 32-bit latch"));
+    }
+    // A 32-bit latch compares low words: the bound is its low32 image
+    // (non-negative by construction), so the `i64` trip math below runs
+    // on values where `i64` order coincides with `u32` order.
+    let k: i64 = match width {
+        Width::B64 => i64::from(k),
+        Width::B32 => i64::from(k) & 0xFFFF_FFFF,
+    };
     // Canonical continue-condition: normalize taken-ness away so every
     // arm below reads "loop continues iff CC(counter)". Each op pairs
     // with its complement (`Lt` taken ⟺ `Ge` untaken, etc.); the
@@ -527,31 +542,31 @@ fn trips_from_cond(
         (JumpOp::Always | JumpOp::Set | JumpOp::Call | JumpOp::Exit, _) => {
             return Err(fail("non-counter latch condition"));
         }
-        (JumpOp::Eq, taken) => Cc::Eq { bound: i64::from(k), hold: taken },
-        (JumpOp::Ne, taken) => Cc::Eq { bound: i64::from(k), hold: !taken },
+        (JumpOp::Eq, taken) => Cc::Eq { bound: k, hold: taken },
+        (JumpOp::Ne, taken) => Cc::Eq { bound: k, hold: !taken },
         (JumpOp::Lt, true) | (JumpOp::Ge, false) => {
-            Cc::Below { bound: i64::from(k), strict: true, signed: false }
+            Cc::Below { bound: k, strict: true, signed: false }
         }
         (JumpOp::Lt, false) | (JumpOp::Ge, true) => {
-            Cc::Above { bound: i64::from(k), strict: false, signed: false }
+            Cc::Above { bound: k, strict: false, signed: false }
         }
         (JumpOp::Gt, true) | (JumpOp::Le, false) => {
-            Cc::Above { bound: i64::from(k), strict: true, signed: false }
+            Cc::Above { bound: k, strict: true, signed: false }
         }
         (JumpOp::Gt, false) | (JumpOp::Le, true) => {
-            Cc::Below { bound: i64::from(k), strict: false, signed: false }
+            Cc::Below { bound: k, strict: false, signed: false }
         }
         (JumpOp::Slt, true) | (JumpOp::Sge, false) => {
-            Cc::Below { bound: i64::from(k), strict: true, signed: true }
+            Cc::Below { bound: k, strict: true, signed: true }
         }
         (JumpOp::Slt, false) | (JumpOp::Sge, true) => {
-            Cc::Above { bound: i64::from(k), strict: false, signed: true }
+            Cc::Above { bound: k, strict: false, signed: true }
         }
         (JumpOp::Sgt, true) | (JumpOp::Sle, false) => {
-            Cc::Above { bound: i64::from(k), strict: true, signed: true }
+            Cc::Above { bound: k, strict: true, signed: true }
         }
         (JumpOp::Sgt, false) | (JumpOp::Sle, true) => {
-            Cc::Below { bound: i64::from(k), strict: false, signed: true }
+            Cc::Below { bound: k, strict: false, signed: true }
         }
     };
     // The frame pointer never strides (writes are ignored); anything else
@@ -584,6 +599,13 @@ fn trips_from_cond(
     let signed = matches!(cc, Cc::Below { signed: true, .. } | Cc::Above { signed: true, .. });
     if !signed && (lo < 0 || bound < 0) {
         return Err(fail("unsigned comparison below zero"));
+    }
+    // A 32-bit latch wraps at 2**32: the counter must be u32-contained
+    // (`lo < 0` already fails above; signed latches return earlier, so
+    // the bound here is the non-negative low32 image). Otherwise the
+    // trip math would count `i64` traversals the low32 loop never takes.
+    if matches!(width, Width::B32) && hi > 0xFFFF_FFFF {
+        return Err(fail("counter exceeds u32 range"));
     }
 
     let traversals = count_traversals(cc, stride, lo, hi, cond_pc)?;

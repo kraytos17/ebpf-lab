@@ -1774,8 +1774,8 @@ fn verify_loop_call(
 fn refine_edge(
     out: &mut VerifierState,
     kind: EdgeKind,
-    last_jump: Option<(JumpOp, Reg, i64)>,
-    last_jump_reg: Option<(JumpOp, Reg, Reg)>,
+    last_jump: Option<(JumpOp, Reg, i64, Width)>,
+    last_jump_reg: Option<(JumpOp, Reg, Reg, Width)>,
 ) {
     let taken = match kind {
         EdgeKind::BranchTrue => true,
@@ -1783,14 +1783,14 @@ fn refine_edge(
         EdgeKind::Fallthrough | EdgeKind::Unconditional => return,
     };
 
-    if let Some((op, dst, k)) = last_jump {
+    if let Some((op, dst, k, width)) = last_jump {
         let incoming = out.regs[dst.index()].clone();
-        refine_reg(&mut out.regs[dst.index()], &incoming, op, k, taken);
+        refine_reg(&mut out.regs[dst.index()], &incoming, op, k, width, taken);
         return;
     }
-    if let Some((op, dst, src)) = last_jump_reg {
-        refine_packet_edge(out, op, dst, src, taken);
-        refine_scalar_edge(out, op, dst, src, taken);
+    if let Some((op, dst, src, width)) = last_jump_reg {
+        refine_packet_edge(out, op, dst, src, width, taken);
+        refine_scalar_edge(out, op, dst, src, width, taken);
     }
 }
 
@@ -1805,7 +1805,14 @@ fn refine_edge(
 /// `u64` ordering diverges from `i64` below zero, so narrowing is
 /// all-or-nothing), signed twins, inexpressible ops — leaves the
 /// state unchanged (sound imprecision).
-fn refine_scalar_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, taken: bool) {
+fn refine_scalar_edge(
+    out: &mut VerifierState,
+    op: JumpOp,
+    dst: Reg,
+    src: Reg,
+    width: Width,
+    taken: bool,
+) {
     // `Gt`/`Ge` swap into `Lt`/`Le` (the rules below write to the
     // swapped roles, so swapping back is implicit); `Set` and the
     // non-comparison jumps have no swap and stay no-ops.
@@ -1832,6 +1839,16 @@ fn refine_scalar_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, t
         ) => (*dlo, *dhi, *slo, *shi),
         _ => return,
     };
+    // A 32-bit compare observes low words only: a dirty side proves
+    // nothing about the high word, so both sides degrade to `Top`
+    // (fail-open, mirroring `refine`); clean sides run the meet logic
+    // below, where `i64` order coincides with `u32` order.
+    if matches!(width, Width::B32) && (dlo < 0 || dhi > 0xFFFF_FFFF || slo < 0 || shi > 0xFFFF_FFFF)
+    {
+        out.regs[dst.index()] = RegType::Scalar(Range::Top);
+        out.regs[src.index()] = RegType::Scalar(Range::Top);
+        return;
+    }
     match op {
         JumpOp::Eq => {
             // Disequality is inexpressible in intervals; equality
@@ -1911,7 +1928,14 @@ fn refine_scalar_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, t
 /// rebased by `PACKET_BASE` before narrowing the offset with [`refine`].
 /// Non-exact scalars, two packet pointers, or inexpressible ops leave the
 /// state unchanged (sound imprecision).
-fn refine_packet_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, taken: bool) {
+fn refine_packet_edge(
+    out: &mut VerifierState,
+    op: JumpOp,
+    dst: Reg,
+    src: Reg,
+    width: Width,
+    taken: bool,
+) {
     let dst_ty = out.regs[dst.index()].clone();
     let src_ty = out.regs[src.index()].clone();
     // Packet on the left, scalar on the right: `off op k_rel`.
@@ -1920,7 +1944,8 @@ fn refine_packet_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, t
         && lo == hi
         && let Some(k_rel) = lo.checked_sub(ebpf_vm::memory::PACKET_BASE)
     {
-        out.regs[dst.index()] = RegType::PacketPtr { offset: refine(*offset, op, k_rel, taken) };
+        out.regs[dst.index()] =
+            RegType::PacketPtr { offset: refine(*offset, op, k_rel, width, taken) };
         return;
     }
     // Scalar on the left, packet on the right: swap the comparison.
@@ -1931,7 +1956,7 @@ fn refine_packet_edge(out: &mut VerifierState, op: JumpOp, dst: Reg, src: Reg, t
         && let Some(swapped) = swap_op(op)
     {
         out.regs[src.index()] =
-            RegType::PacketPtr { offset: refine(*offset, swapped, k_rel, taken) };
+            RegType::PacketPtr { offset: refine(*offset, swapped, k_rel, width, taken) };
     }
 }
 
@@ -2402,7 +2427,14 @@ fn check_and_transfer(
 /// [`RegType::MapPtr`]. Proven map pointers survive untouched (a second
 /// null check must not degrade them). Everything else keeps the existing
 /// scalar behavior.
-fn refine_reg(reg: &mut RegType, incoming: &RegType, op: JumpOp, k: i64, taken: bool) {
+fn refine_reg(
+    reg: &mut RegType,
+    incoming: &RegType,
+    op: JumpOp,
+    k: i64,
+    width: Width,
+    taken: bool,
+) {
     if let RegType::MaybeMapPtr { fd } = *incoming {
         // Normalize `Ne` to its `Eq` complement, mirroring `refine`.
         let (op, taken) = match (op, taken) {
@@ -2423,21 +2455,23 @@ fn refine_reg(reg: &mut RegType, incoming: &RegType, op: JumpOp, k: i64, taken: 
     if matches!(incoming, RegType::MapPtr { .. }) {
         return;
     }
-    *reg = RegType::Scalar(refine(incoming.scalar_range(), op, k, taken));
+    *reg = RegType::Scalar(refine(incoming.scalar_range(), op, k, width, taken));
 }
 
-/// Extract the comparison op, compared register, and immediate from a jump.
-fn jump_info(insn: &Insn) -> Option<(JumpOp, Reg, i64)> {
+/// Extract the comparison op, compared register, immediate, and width from a jump.
+fn jump_info(insn: &Insn) -> Option<(JumpOp, Reg, i64, Width)> {
     match insn {
-        Insn::Jump { op, dst, src: Operand::Imm(k), .. } => Some((*op, *dst, i64::from(*k))),
+        Insn::Jump { op, dst, src: Operand::Imm(k), width, .. } => {
+            Some((*op, *dst, i64::from(*k), *width))
+        }
         _ => None,
     }
 }
 
-/// Extract the comparison op and both registers from a reg-reg jump.
-const fn jump_info_reg(insn: &Insn) -> Option<(JumpOp, Reg, Reg)> {
+/// Extract the comparison op, both registers, and width from a reg-reg jump.
+const fn jump_info_reg(insn: &Insn) -> Option<(JumpOp, Reg, Reg, Width)> {
     match insn {
-        Insn::Jump { op, dst, src: Operand::Reg(r), .. } => Some((*op, *dst, *r)),
+        Insn::Jump { op, dst, src: Operand::Reg(r), width, .. } => Some((*op, *dst, *r, *width)),
         _ => None,
     }
 }
@@ -2938,7 +2972,7 @@ impl RegType {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use ebpf_isa::insn::{AluOp, JumpOp, Reg};
+    use ebpf_isa::insn::{AluOp, JumpOp, Reg, Width};
 
     use super::{refine_packet_edge, refine_reg, refine_scalar_edge, swap_op};
     use crate::VerifyError;
@@ -2947,9 +2981,9 @@ mod tests {
 
     /// Refine on one successor edge the way `verify` does: `out` starts as
     /// a clone of the block-exit state, `incoming` is the pre-edge state.
-    fn edge(incoming: &RegType, op: JumpOp, k: i64, taken: bool) -> RegType {
+    fn edge(incoming: &RegType, op: JumpOp, k: i64, width: Width, taken: bool) -> RegType {
         let mut out = incoming.clone();
-        refine_reg(&mut out, incoming, op, k, taken);
+        refine_reg(&mut out, incoming, op, k, width, taken);
         out
     }
 
@@ -2959,12 +2993,13 @@ mod tests {
         dst_ty: &RegType,
         src_ty: &RegType,
         op: JumpOp,
+        width: Width,
         taken: bool,
     ) -> (RegType, RegType) {
         let mut out = VerifierState::initial_xdp(Some(64), Vec::new());
         out.regs[2] = dst_ty.clone();
         out.regs[3] = src_ty.clone();
-        refine_packet_edge(&mut out, op, Reg(2), Reg(3), taken);
+        refine_packet_edge(&mut out, op, Reg(2), Reg(3), width, taken);
         (out.regs[2].clone(), out.regs[3].clone())
     }
 
@@ -2974,12 +3009,13 @@ mod tests {
         dst_ty: &RegType,
         src_ty: &RegType,
         op: JumpOp,
+        width: Width,
         taken: bool,
     ) -> (RegType, RegType) {
         let mut out = VerifierState::initial_xdp(Some(64), Vec::new());
         out.regs[2] = dst_ty.clone();
         out.regs[3] = src_ty.clone();
-        refine_scalar_edge(&mut out, op, Reg(2), Reg(3), taken);
+        refine_scalar_edge(&mut out, op, Reg(2), Reg(3), width, taken);
         (out.regs[2].clone(), out.regs[3].clone())
     }
 
@@ -3124,22 +3160,25 @@ mod tests {
         let maybe = RegType::MaybeMapPtr { fd: 1 };
         // Immediate `== 0` / `!= 0` are the only refining comparisons:
         // null edge → exact-zero scalar, non-null edge → proven pointer.
-        assert_eq!(edge(&maybe, JumpOp::Eq, 0, true), RegType::Scalar(Range::exact(0)));
+        assert_eq!(edge(&maybe, JumpOp::Eq, 0, Width::B64, true), RegType::Scalar(Range::exact(0)));
         assert_eq!(
-            edge(&maybe, JumpOp::Eq, 0, false),
+            edge(&maybe, JumpOp::Eq, 0, Width::B64, false),
             RegType::MapPtr { fd: 1, offset: Range::exact(0) }
         );
         assert_eq!(
-            edge(&maybe, JumpOp::Ne, 0, true),
+            edge(&maybe, JumpOp::Ne, 0, Width::B64, true),
             RegType::MapPtr { fd: 1, offset: Range::exact(0) }
         );
-        assert_eq!(edge(&maybe, JumpOp::Ne, 0, false), RegType::Scalar(Range::exact(0)));
+        assert_eq!(
+            edge(&maybe, JumpOp::Ne, 0, Width::B64, false),
+            RegType::Scalar(Range::exact(0))
+        );
         // Non-zero k against a null check, and every other comparison,
         // leave the nullable pointer unchanged on both edges.
         for (op, k) in [(JumpOp::Eq, 5), (JumpOp::Ne, 5), (JumpOp::Gt, 0), (JumpOp::Sle, 0)] {
             for taken in [true, false] {
                 assert_eq!(
-                    edge(&maybe, op, k, taken),
+                    edge(&maybe, op, k, Width::B64, taken),
                     maybe,
                     "op {op:?} k {k} taken {taken} should not refine"
                 );
@@ -3161,7 +3200,7 @@ mod tests {
             (JumpOp::Gt, 5, false),
         ] {
             assert_eq!(
-                edge(&proven, op, k, taken),
+                edge(&proven, op, k, Width::B64, taken),
                 proven,
                 "op {op:?} k {k} taken {taken} should not degrade a proven pointer"
             );
@@ -3174,7 +3213,7 @@ mod tests {
         // degrading to `Top`.
         let scalar = RegType::Scalar(Range::Interval { lo: 0, hi: 10 });
         assert_eq!(
-            edge(&scalar, JumpOp::Lt, 5, true),
+            edge(&scalar, JumpOp::Lt, 5, Width::B64, true),
             RegType::Scalar(Range::Interval { lo: 0, hi: 4 })
         );
     }
@@ -3197,17 +3236,17 @@ mod tests {
         let base = ebpf_vm::memory::PACKET_BASE;
         let pkt = RegType::PacketPtr { offset: Range::Interval { lo: 0, hi: 100 } };
         let end = RegType::Scalar(Range::exact(base + 64));
-        let (false_pkt, _) = packet_edge(&pkt, &end, JumpOp::Gt, false);
+        let (false_pkt, _) = packet_edge(&pkt, &end, JumpOp::Gt, Width::B64, false);
         assert_eq!(false_pkt, RegType::PacketPtr { offset: Range::Interval { lo: 0, hi: 64 } });
         // Taken edge proves `off > 64`.
-        let (taken_pkt, _) = packet_edge(&pkt, &end, JumpOp::Gt, true);
+        let (taken_pkt, _) = packet_edge(&pkt, &end, JumpOp::Gt, Width::B64, true);
         assert_eq!(taken_pkt, RegType::PacketPtr { offset: Range::Interval { lo: 65, hi: 100 } });
         // Swapped operands (`jlt end, pkt`) refine the packet register.
-        let (_, swapped) = packet_edge(&end, &pkt, JumpOp::Lt, false);
+        let (_, swapped) = packet_edge(&end, &pkt, JumpOp::Lt, Width::B64, false);
         assert_eq!(swapped, RegType::PacketPtr { offset: Range::Interval { lo: 0, hi: 64 } });
         // Non-exact scalars do not refine (sound imprecision).
         let fuzzy = RegType::Scalar(Range::Interval { lo: base, hi: base + 128 });
-        let (untouched, _) = packet_edge(&pkt, &fuzzy, JumpOp::Gt, false);
+        let (untouched, _) = packet_edge(&pkt, &fuzzy, JumpOp::Gt, Width::B64, false);
         assert_eq!(untouched, pkt);
     }
 
@@ -3219,48 +3258,49 @@ mod tests {
         let narrow = || RegType::Scalar(Range::Interval { lo: 0, hi: 7 });
         // `Eq` taken meets both sides; untaken is an identity.
         let (met_dst, met_src) =
-            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Eq, true);
+            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Eq, Width::B64, true);
         assert_eq!(met_dst, RegType::Scalar(Range::exact(5)));
         assert_eq!(met_src, RegType::Scalar(Range::exact(5)));
-        let (same_dst, same_src) = scalar_edge(&wide(), &narrow(), JumpOp::Eq, false);
+        let (same_dst, same_src) = scalar_edge(&wide(), &narrow(), JumpOp::Eq, Width::B64, false);
         assert_eq!((same_dst, same_src), (wide(), narrow()));
         // `Ne` taken is an identity; untaken meets like `Eq` taken.
-        let (ne_dst, ne_src) = scalar_edge(&wide(), &narrow(), JumpOp::Ne, true);
+        let (ne_dst, ne_src) = scalar_edge(&wide(), &narrow(), JumpOp::Ne, Width::B64, true);
         assert_eq!((ne_dst, ne_src), (wide(), narrow()));
         let (ne_met, _) =
-            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Ne, false);
+            scalar_edge(&wide(), &RegType::Scalar(Range::exact(5)), JumpOp::Ne, Width::B64, false);
         assert_eq!(ne_met, RegType::Scalar(Range::exact(5)));
         // `Lt` taken clamps both ends; untaken is the dual.
-        let (lt_dst, lt_src) = scalar_edge(&wide(), &narrow(), JumpOp::Lt, true);
+        let (lt_dst, lt_src) = scalar_edge(&wide(), &narrow(), JumpOp::Lt, Width::B64, true);
         assert_eq!(lt_dst, RegType::Scalar(Range::Interval { lo: 0, hi: 6 }));
         assert_eq!(lt_src, RegType::Scalar(Range::Interval { lo: 1, hi: 7 }));
         let (dual_dst, dual_src) = scalar_edge(
             &RegType::Scalar(Range::Interval { lo: 2, hi: 9 }),
             &narrow(),
             JumpOp::Lt,
+            Width::B64,
             false,
         );
         assert_eq!(dual_dst, RegType::Scalar(Range::Interval { lo: 2, hi: 9 }));
         assert_eq!(dual_src, RegType::Scalar(Range::Interval { lo: 0, hi: 7 }));
         // `Gt` swaps into `Lt`.
         let four = RegType::Scalar(Range::exact(4));
-        let (swap_dst, swap_src) = scalar_edge(&wide(), &four, JumpOp::Gt, true);
+        let (swap_dst, swap_src) = scalar_edge(&wide(), &four, JumpOp::Gt, Width::B64, true);
         assert_eq!(swap_dst, RegType::Scalar(Range::Interval { lo: 5, hi: 10 }));
         assert_eq!(swap_src, four);
         // Negative sides make order edges identities (unsigned
         // ordering diverges from `i64` below zero).
         let neg = RegType::Scalar(Range::Interval { lo: -5, hi: 5 });
-        let (below_dst, below_src) = scalar_edge(&neg, &narrow(), JumpOp::Lt, true);
+        let (below_dst, below_src) = scalar_edge(&neg, &narrow(), JumpOp::Lt, Width::B64, true);
         assert_eq!((below_dst, below_src), (neg, narrow()));
         // `Top` and `Set` stay put.
         let top = RegType::Scalar(Range::Top);
-        let (top_dst, top_src) = scalar_edge(&top, &narrow(), JumpOp::Lt, true);
+        let (top_dst, top_src) = scalar_edge(&top, &narrow(), JumpOp::Lt, Width::B64, true);
         assert_eq!((top_dst, top_src), (top, narrow()));
-        let (set_dst, set_src) = scalar_edge(&wide(), &narrow(), JumpOp::Set, true);
+        let (set_dst, set_src) = scalar_edge(&wide(), &narrow(), JumpOp::Set, Width::B64, true);
         assert_eq!((set_dst, set_src), (wide(), narrow()));
         // Underflow empties the taken edge.
         let zero = RegType::Scalar(Range::exact(0));
-        let (empty, _) = scalar_edge(&zero, &zero, JumpOp::Lt, true);
+        let (empty, _) = scalar_edge(&zero, &zero, JumpOp::Lt, Width::B64, true);
         assert_eq!(empty, RegType::Scalar(Range::Bottom));
     }
 
@@ -3437,6 +3477,40 @@ mod tests {
         assert_eq!(
             super::check_and_transfer(0, &store, &mut filled, helpers).unwrap_err(),
             VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
+    }
+
+    /// A `B32`-compared dirty index degrades to `Top`, and the map span
+    /// check fails closed on `Top`: the old narrowing to `exact(5)`
+    /// would have admitted `0x1_0000_0005` past a `[5, 5]` span, while
+    /// the gate keeps the high word unproven and the access rejects.
+    #[test]
+    fn b32_dirty_index_rejects_map_span() {
+        use ebpf_isa::{BtfValueLayout, MemSize};
+
+        let desc = |layout: Option<BtfValueLayout>| ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: layout,
+        };
+        let state = VerifierState::initial_with_maps(vec![None, Some(desc(None))]);
+        // Old code narrowed this to `exact(5)`; the gate degrades.
+        let refined = super::refine(Range::Top, JumpOp::Eq, 5, Width::B32, true);
+        assert_eq!(refined, Range::Top);
+        assert_eq!(
+            super::check_map_value_bounds(&state, 1, refined, MemSize::B, 0).unwrap_err(),
+            VerifyError::MapValueOutOfBounds {
+                pc: 0,
+                fd: 1,
+                offset: i32::MAX,
+                size: 1,
+                value_size: 8
+            }
         );
     }
 

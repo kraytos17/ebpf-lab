@@ -509,6 +509,30 @@ fn verify_run_map_cmp_reg_index() {
 }
 
 #[test]
+fn verify_jmp32_clean_index() {
+    // JMP32 clean path: hash byte 0 (`0x0A`) narrows `[0,15]`
+    // (u32-contained), so `jne32 r2, 10` falls through, `- 8`
+    // yields 2, and the fd-2 array byte exits 0.
+    let out = run_ok(&["disasm", &fixture("jmp32_clean_index.bin").to_string_lossy()]);
+    assert!(out.contains("jne r2, 10"), "out: {out}");
+    let out = run_ok(&[
+        "verify",
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+        &fixture("jmp32_clean_index.bin").to_string_lossy(),
+    ]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&[
+        "xdp",
+        &fixture("jmp32_clean_index.bin").to_string_lossy(),
+        &fixture("pkt_ipv4_tcp.pkt").to_string_lossy(),
+        "--maps",
+        &fixture("maps_example.json").to_string_lossy(),
+    ]);
+    assert!(out.contains("xdp: XDP_ABORTED (0)"), "out: {out}");
+}
+
+#[test]
 fn disasm_verify_xdp_map_pkt_key_access() {
     // Packet-keyed lookup: the narrowed `[0,3]` index builds a
     // packet key in place, and the array byte exits 42.

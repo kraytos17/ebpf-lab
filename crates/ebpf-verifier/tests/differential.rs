@@ -328,6 +328,22 @@ fn arb_calls() -> impl Strategy<Value = Raw> {
     ]
 }
 
+/// JMP32 spot-checks: tiny-immediate comparisons plus the upper-dirt
+/// and sign-boundary immediates (`0xFFFFFFFF`-sentinel idiom and the
+/// sign-extension edges where `i64` order diverges from the low32 view).
+fn arb_jmp32() -> impl Strategy<Value = Raw> {
+    prop_oneof![
+        1 => (arb_reg(), -4i32..5, -4i16..5)
+            .prop_map(|(dst, imm, off)| Raw { op: 0x16, dst, src: 0, off, imm }),
+        1 => (
+            arb_reg(),
+            prop_oneof![Just(-1i32), Just(i32::MIN), Just(i32::MAX)],
+            -4i16..5,
+        )
+            .prop_map(|(dst, imm, off)| Raw { op: 0x16, dst, src: 0, off, imm }),
+    ]
+}
+
 fn arb_raw() -> impl Strategy<Value = Raw> {
     prop_oneof![
         6 => (arb_reg(), -16i32..16).prop_map(|(dst, imm)| Raw { op: 0xb7, dst, src: 0, off: 0, imm }),
@@ -459,9 +475,9 @@ fn arb_raw() -> impl Strategy<Value = Raw> {
             .prop_map(|(dst, imm, off)| Raw { op: 0x65, dst, src: 0, off, imm }),
         1 => (arb_reg(), -4i32..5, -4i16..5)
             .prop_map(|(dst, imm, off)| Raw { op: 0xc5, dst, src: 0, off, imm }),
-        // JMP32 class spot-check: the 32-bit comparison halves.
-        1 => (arb_reg(), -4i32..5, -4i16..5)
-            .prop_map(|(dst, imm, off)| Raw { op: 0x16, dst, src: 0, off, imm }),
+        // JMP32 class spot-checks (tiny, upper-dirt, and
+        // sign-boundary immediates).
+        1 => arb_jmp32(),
         1 => (-4i16..5).prop_map(|off| Raw { op: 0x05, dst: 0, src: 0, off, imm: 0 }),
     ]
 }

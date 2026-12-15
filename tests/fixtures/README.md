@@ -36,6 +36,7 @@ the raw decoder).
 | `map_lookup_null_load.bin` | 8 slots (7 insns) | `ldimm r1, 1; key@r10-8 = 2 (absent); call 1; ldxdw r3, [r0+0]; exit` | ❌ `NullMapPtrAccess` (VM: `OutOfBounds` @0x0) | Unguarded dereference of a lookup miss (v0.8) |
 | `map_value_oob.bin` | 9 slots (8 insns) | `ldimm r1, 1; key@r10-8 = 1; call 1; jeq r0, 0, +1; ldxdw r3, [r0+8]; exit` | ❌ `MapValueOutOfBounds` (VM: `OutOfBounds` @0x30008) | `value_size` bounds checked before alignment (v0.8) |
 | `map_value_misaligned.bin` | 9 slots (8 insns) | `ldimm r1, 1; key@r10-8 = 1; call 1; jeq r0, 0, +1; ldxw r3, [r0+1]; exit` | ❌ `Misaligned` (@0x30001, needs 4) | In-range but unaligned map-value access (v0.8) |
+| `jmp32_clean_index.bin` | 23 | hash `key@r10-8 = 1` → byte 0; `jge`/`jlt` narrow `[0,15]`; `jne32 r2, 10` falls through; `sub r2, 8`; array `key@r10-16 = 0` → byte 2; exit | 0 (`XDP_ABORTED`) | JMP32 clean path: u32-contained ranges narrow through 32-bit compares; verifies identically pre/post width gate (no-over-widening pin) |
 | `endian.bin` | 4 | `mov r1, 0x12345678; end64 le r1, 32; mov r0, r1; exit` | 0x12345678 | `BPF_END` acceptance path (v0.7) |
 | `stack.bin` | 4 | `mov r1, 42; stxdw [r10-8], r1; ldxdw r0, [r10-8]; exit` | 42 | Stack store/load roundtrip, frame pointer |
 | `uninit_read.bin` | 2 | `ldxdw r0, [r10-8]; exit` | ❌ `UninitializedRead` | Canonical unread-stack rejection (v0.5 verifier example) |
