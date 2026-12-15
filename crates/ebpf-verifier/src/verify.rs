@@ -378,6 +378,8 @@ fn check_csum_buffer(
         check_csum_data(base_off, size_hi, pc, state.data_len)
     } else if let RegType::MutDataPtr { offset: base_off } = &state.regs[ptr.index()] {
         check_csum_data(base_off, size_hi, pc, state.writable_data_len)
+    } else if let RegType::MetaPtr { offset: base_off } = &state.regs[ptr.index()] {
+        check_meta_bulk(state, base_off, size_hi, pc)
     } else {
         // Stack path plus every other shape: `ensure_stack_ptr` rejects
         // scalars, context pointers, and uninitialized registers with
@@ -400,6 +402,44 @@ fn check_csum_buffer(
         }
         Ok(())
     }
+}
+
+/// Metadata bulk span against the valid suffix (split out for line
+/// length): mirrors `check_csum_data` in window-relative coords (no
+/// alignment: the byte-wise loop never trips).
+fn check_meta_bulk(
+    state: &VerifierState,
+    base_off: &Range,
+    size_hi: i64,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let Some(meta_len) = state.meta_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+    if matches!(base_off, Range::Bottom) {
+        return Ok(());
+    }
+    let out_of_bounds = || VerifyError::PacketOutOfBounds {
+        pc,
+        offset: 0,
+        size: u8::try_from(size_hi).unwrap_or(u8::MAX),
+        packet_len: meta_len,
+    };
+    let (lo, hi) = match base_off {
+        Range::Interval { lo, hi } => (*lo, *hi),
+        Range::Top => (i64::MIN, i64::MAX),
+        Range::Bottom => return Ok(()),
+    };
+    let size = u64::try_from(size_hi).map_err(|_| out_of_bounds())?;
+    let end_hi = hi.checked_add_unsigned(size).ok_or_else(out_of_bounds)?;
+    let cap = i64::try_from(ebpf_vm::memory::MAX_ADJUST_GROWTH).map_err(|_| out_of_bounds())?;
+    let floor = cap
+        .checked_sub(i64::try_from(meta_len).map_err(|_| out_of_bounds())?)
+        .ok_or_else(out_of_bounds)?;
+    if lo < floor || end_hi > cap {
+        return Err(out_of_bounds());
+    }
+    Ok(())
 }
 
 /// Staged-data readable-range proof for `check_csum_buffer` (split out
@@ -565,10 +605,10 @@ fn check_adjust_len_offset(
 /// even `NotInit` passes). On success the packet length becomes
 /// `len - delta` and every `PacketPtr` register degrades to `Top`
 /// (kernel invalidation: absolute offsets shift, so prior derivations
-/// are stale). `DataPtr`/`MutDataPtr`/`XdpMdPtr` stay valid (staged
-/// data and the context are unchanged). Effect is exact `r0 = 0`; no
-/// `may_write_memory` override (packet-only write: stack stays valid,
-/// packet loads are already `Top`).
+/// are stale). `DataPtr`/`MutDataPtr`/`MetaPtr`/`XdpMdPtr` stay valid
+/// (staged data, metadata, and the context are unchanged). Effect is
+/// exact `r0 = 0`; no `may_write_memory` override (packet-only write:
+/// stack stays valid, packet loads are already `Top`).
 #[derive(Debug, Clone, Copy)]
 pub struct XdpAdjustHead;
 
@@ -590,10 +630,10 @@ impl HelperSignature for XdpAdjustHead {
 /// is ignored like head. On success the packet length becomes
 /// `len - delta` and every `PacketPtr` register degrades to `Top`
 /// (conservative like head: the end moves, so absolute derivations
-/// are stale). `DataPtr`/`MutDataPtr`/`XdpMdPtr` stay valid (staged
-/// data and the context are unchanged). Effect is exact `r0 = 0`; no
-/// `may_write_memory` override (packet-only write: stack stays valid,
-/// packet loads are already `Top`).
+/// are stale). `DataPtr`/`MutDataPtr`/`MetaPtr`/`XdpMdPtr` stay valid
+/// (staged data, metadata, and the context are unchanged). Effect is
+/// exact `r0 = 0`; no `may_write_memory` override (packet-only write:
+/// stack stays valid, packet loads are already `Top`).
 #[derive(Debug, Clone, Copy)]
 pub struct XdpAdjustTail;
 
@@ -603,6 +643,71 @@ impl HelperSignature for XdpAdjustTail {
         state.packet_len = usize::try_from(new_len).ok();
         for reg in &mut state.regs {
             if matches!(reg, RegType::PacketPtr { .. }) {
+                *reg = RegType::Scalar(Range::Top);
+            }
+        }
+        Ok(RegType::Scalar(Range::exact(0)))
+    }
+}
+
+/// Metadata-length proof shared by the adjust-meta helper: the delta
+/// must be an exact scalar; the resulting length must stay in
+/// `[0, 256]` (the meta window cap, mirroring the packet growth cap —
+/// validity is suffix-relative, never packet-relative).
+fn check_adjust_meta_offset(
+    state: &VerifierState,
+    offset_reg: Reg,
+    pc: usize,
+) -> Result<usize, VerifyError> {
+    let delta = match &state.regs[offset_reg.index()] {
+        RegType::Scalar(Range::Interval { lo, hi }) if lo == hi => *lo,
+        // A range or `Top` cannot name the exact length the model
+        // needs: fail-closed with the size variant, not the type one.
+        RegType::Scalar(_) => return Err(VerifyError::InvalidXdpAdjust { pc }),
+        RegType::NotInit => return Err(VerifyError::UninitRegister { pc, reg: offset_reg.0 }),
+        _ => {
+            return Err(VerifyError::TypeMismatch {
+                pc,
+                register: offset_reg.0,
+                expected: "scalar offset",
+                found: "pointer",
+            });
+        }
+    };
+    let Some(meta_len) = state.meta_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+    let len_i64 = i64::try_from(meta_len).map_err(|_| VerifyError::InvalidXdpAdjust { pc })?;
+    let new_len = len_i64.checked_sub(delta).ok_or(VerifyError::InvalidXdpAdjust { pc })?;
+    // Growth is capped at the meta window (256); shrink cannot
+    // underflow. `Top`/range deltas cannot name an exact length, so
+    // they reject above rather than degrading.
+    if !(0..=256).contains(&new_len) {
+        return Err(VerifyError::InvalidXdpAdjust { pc });
+    }
+    usize::try_from(new_len).map_err(|_| VerifyError::InvalidXdpAdjust { pc })
+}
+
+/// `bpf_xdp_adjust_meta` (func 54): `r2` is the signed byte delta
+/// (negative pushes `data_meta` back, growing the metadata area;
+/// positive pulls it forward, shrinking it). `r1` is ignored like the
+/// head/tail siblings. On success the staged length becomes
+/// `meta_len - delta` and every `MetaPtr` register degrades to `Top`
+/// (the front moves, so prior derivations are stale). `PacketPtr`
+/// deliberately survives: `data`/`data_end` never move, so packet
+/// derivations stay valid — this differs from head/tail on purpose.
+/// `DataPtr`/`MutDataPtr`/`XdpMdPtr` stay valid (staged data and the
+/// context are unchanged). Effect is exact `r0 = 0`; no
+/// `may_write_memory` override (meta-only write: stack stays valid).
+#[derive(Debug, Clone, Copy)]
+pub struct XdpAdjustMeta;
+
+impl HelperSignature for XdpAdjustMeta {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        let new_len = check_adjust_meta_offset(state, Reg(2), pc)?;
+        state.meta_len = Some(new_len);
+        for reg in &mut state.regs {
+            if matches!(reg, RegType::MetaPtr { .. }) {
                 *reg = RegType::Scalar(Range::Top);
             }
         }
@@ -652,7 +757,8 @@ fn map_fd_in(state: &VerifierState, reg: Reg, pc: usize) -> Result<Option<i64>, 
         | RegType::XdpMdPtr
         | RegType::PacketPtr { .. }
         | RegType::DataPtr { .. }
-        | RegType::MutDataPtr { .. } => Err(VerifyError::TypeMismatch {
+        | RegType::MutDataPtr { .. }
+        | RegType::MetaPtr { .. } => Err(VerifyError::TypeMismatch {
             pc,
             register: reg.0,
             expected: "scalar file descriptor",
@@ -683,7 +789,8 @@ const fn map_value_fd(
         | RegType::XdpMdPtr
         | RegType::PacketPtr { .. }
         | RegType::DataPtr { .. }
-        | RegType::MutDataPtr { .. } => Ok(None),
+        | RegType::MutDataPtr { .. }
+        | RegType::MetaPtr { .. } => Ok(None),
     }
 }
 
@@ -707,6 +814,51 @@ fn span_in(lo: i64, hi: i64, size: usize, len: usize) -> Result<(i32, usize), i3
         return Err(report());
     }
     Ok((report(), end))
+}
+
+/// Metadata map-key span (split out for line length): keys read through
+/// any readable region (the VM copies key bytes via `read_guest_bytes`);
+/// the span must fit the valid suffix, shifted into `[0, meta_len)` for
+/// `span_in`.
+fn check_meta_key(
+    state: &VerifierState,
+    offset: Range,
+    size: usize,
+    width: u8,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let Some(meta_len) = state.meta_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+    let Range::Interval { lo, hi } = offset else {
+        return Err(VerifyError::PacketOutOfBounds {
+            pc,
+            offset: i32::MAX,
+            size: width,
+            packet_len: meta_len,
+        });
+    };
+    let floor = i64::try_from(ebpf_vm::memory::MAX_ADJUST_GROWTH.checked_sub(meta_len).ok_or(
+        VerifyError::PacketOutOfBounds { pc, offset: i32::MAX, size: width, packet_len: meta_len },
+    )?)
+    .map_err(|_| VerifyError::PacketOutOfBounds {
+        pc,
+        offset: i32::MAX,
+        size: width,
+        packet_len: meta_len,
+    })?;
+    let shift = |v: i64| {
+        v.checked_sub(floor).ok_or(VerifyError::PacketOutOfBounds {
+            pc,
+            offset: i32::MAX,
+            size: width,
+            packet_len: meta_len,
+        })
+    };
+    span_in(shift(lo)?, shift(hi)?, size, meta_len).map_err(|off| {
+        VerifyError::PacketOutOfBounds { pc, offset: off, size: width, packet_len: meta_len }
+    })?;
+    Ok(())
 }
 
 /// Validate a map key/value pointer: its `size` bytes must be readable
@@ -792,6 +944,7 @@ fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Resul
             })?;
             Ok(())
         }
+        RegType::MetaPtr { offset } => check_meta_key(state, offset, size, width, pc),
         RegType::MapPtr { fd, offset } => {
             let Some(desc) = map_desc(state, fd) else {
                 return Err(VerifyError::BadMapFd { pc, fd });
@@ -1031,6 +1184,7 @@ impl HelperSignatureRegistry {
         static L4REPLACE: L4CsumReplace = L4CsumReplace;
         static ADJUSTHEAD: XdpAdjustHead = XdpAdjustHead;
         static ADJUSTTAIL: XdpAdjustTail = XdpAdjustTail;
+        static ADJUSTMETA: XdpAdjustMeta = XdpAdjustMeta;
         static LOOKUP: MapLookup = MapLookup;
         static UPDATE: MapUpdate = MapUpdate;
         static DELETE: MapDelete = MapDelete;
@@ -1054,6 +1208,7 @@ impl HelperSignatureRegistry {
             11 => Some(&L4REPLACE),
             44 => Some(&ADJUSTHEAD),
             65 => Some(&ADJUSTTAIL),
+            54 => Some(&ADJUSTMETA),
             _ => None,
         }
     }
@@ -1294,6 +1449,7 @@ fn verify_from(
         } else {
             let mut state = VerifierState::initial_with_maps(map_table);
             state.packet_len = config.packet_len;
+            state.meta_len = config.packet_len.map(|_| 0);
             state
         }
     });
@@ -2129,6 +2285,9 @@ fn ptr_alu_transfer(state: &mut VerifierState, op: AluOp, dst: Reg, src: Operand
                     RegType::MutDataPtr { offset } => {
                         Some(RegType::MutDataPtr { offset: shifted(offset) })
                     }
+                    RegType::MetaPtr { offset } => {
+                        Some(RegType::MetaPtr { offset: shifted(offset) })
+                    }
                     RegType::MapPtr { fd, offset } => {
                         Some(RegType::MapPtr { fd, offset: shifted(offset) })
                     }
@@ -2286,6 +2445,8 @@ fn check_fetch_add(
     Ok(())
 }
 
+// Every region arm lives in this dispatch (same bend as `verify_from`).
+#[allow(clippy::too_many_lines)]
 fn check_and_transfer(
     pc: usize,
     insn: &Insn,
@@ -2334,6 +2495,8 @@ fn check_and_transfer(
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
+            } else if let RegType::MetaPtr { offset: base_off } = state.regs[base.index()] {
+                check_meta_load(state, base_off, *offset, *size, *dst, pc)?;
             } else {
                 let (start, lo, hi) = check_mem_access(state, *base, *offset, *size, pc)?;
                 // Every spanned byte must be initialized — a partial store
@@ -2359,6 +2522,8 @@ fn check_and_transfer(
                 // the VM.
                 let start = base_off + Range::exact(i64::from(*offset));
                 check_map_value_bounds(state, fd, start, *size, pc)?;
+            } else if let RegType::MetaPtr { offset: base_off } = state.regs[base.index()] {
+                check_meta_store(state, base_off, *offset, *size, pc)?;
             } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
                 // Staged writable data accepts in-bounds stores (bounds
                 // before alignment, same priority as the VM); the image
@@ -2631,6 +2796,17 @@ fn check_ctx_load(
             ebpf_vm::memory::PACKET_BASE.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
         return Ok(RegType::Scalar(Range::exact(end_abs)));
     }
+    if offset == 8 && matches!(size, MemSize::W) {
+        // `data_meta`, top-anchored: the window base never moves, so the
+        // offset is exact whenever the staged length is.
+        let Some(meta_len) = state.meta_len else {
+            return Err(VerifyError::NoPacketContext { pc });
+        };
+        let rel = ebpf_vm::memory::MAX_ADJUST_GROWTH
+            .checked_sub(meta_len)
+            .ok_or(VerifyError::NoPacketContext { pc })?;
+        return Ok(RegType::MetaPtr { offset: Range::exact(i64::try_from(rel).unwrap_or(0)) });
+    }
     Ok(RegType::Scalar(Range::Top))
 }
 
@@ -2690,6 +2866,99 @@ fn check_packet_bounds(
         });
     }
     Ok(())
+}
+
+/// Check a metadata load/store against the valid suffix.
+///
+/// Window-relative offsets must land in `[256 - meta_len, 256)`
+/// (top-anchored: `data_meta` moves while the window base stays fixed,
+/// so no re-derivation is needed across adjusts). `Bottom` passes (dead
+/// edge); `Top` and past-suffix spans fail closed with
+/// `PacketOutOfBounds` (the window is packet-adjacent staging, so the
+/// packet diagnostic names the image). Alignment mirrors
+/// [`check_packet_bounds`].
+fn check_meta_bounds(
+    state: &VerifierState,
+    base_off: Range,
+    offset: i16,
+    size: MemSize,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let Some(meta_len) = state.meta_len else {
+        return Err(VerifyError::NoPacketContext { pc });
+    };
+
+    if matches!(base_off, Range::Bottom) {
+        return Ok(());
+    }
+
+    let width = usize::from(size.bytes());
+    let out_of_bounds = || VerifyError::PacketOutOfBounds {
+        pc,
+        offset: i32::from(offset),
+        size: size.bytes(),
+        packet_len: meta_len,
+    };
+    let (lo, hi) = match base_off {
+        Range::Interval { lo, hi } => (lo, hi),
+        Range::Top => (i64::MIN, i64::MAX),
+        Range::Bottom => return Ok(()),
+    };
+
+    let imm = i64::from(offset);
+    let start_lo = lo.checked_add(imm).ok_or_else(out_of_bounds)?;
+    let start_hi = hi.checked_add(imm).ok_or_else(out_of_bounds)?;
+    let end_hi = start_hi
+        .checked_add(i64::try_from(width).map_err(|_| out_of_bounds())?)
+        .ok_or_else(out_of_bounds)?;
+
+    let cap = i64::try_from(ebpf_vm::memory::MAX_ADJUST_GROWTH).map_err(|_| out_of_bounds())?;
+    let floor = cap
+        .checked_sub(i64::try_from(meta_len).map_err(|_| out_of_bounds())?)
+        .ok_or_else(out_of_bounds)?;
+    if start_lo < floor || end_hi > cap {
+        return Err(out_of_bounds());
+    }
+    if width > 1
+        && (start_lo != start_hi
+            || start_lo.rem_euclid(i64::try_from(width).map_err(|_| out_of_bounds())?) != 0)
+    {
+        return Err(VerifyError::MisalignedAccess {
+            pc,
+            offset: i32::try_from(start_lo).unwrap_or(i32::MAX),
+            size: size.bytes(),
+        });
+    }
+    Ok(())
+}
+
+/// Metadata load: bounds then `Top` (loads observe unknown bytes).
+/// Split out for line length like the data arms it mirrors.
+fn check_meta_load(
+    state: &mut VerifierState,
+    base_off: Range,
+    offset: i16,
+    size: MemSize,
+    dst: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    check_meta_bounds(state, base_off, offset, size, pc)?;
+    if !dst.is_frame_ptr() {
+        state.regs[dst.index()] = RegType::Scalar(Range::Top);
+    }
+    Ok(())
+}
+
+/// Metadata store: bounds only (the suffix stays fully initialized, so
+/// no init marking is needed). Split out for line length.
+fn check_meta_store(
+    state: &VerifierState,
+    base_off: Range,
+    offset: i16,
+    size: MemSize,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    check_meta_bounds(state, base_off, offset, size, pc)
 }
 
 /// Error for stores through packet/context pointers (read-only memory).
@@ -2912,6 +3181,12 @@ const fn ensure_stack_ptr(state: &VerifierState, r: Reg, pc: usize) -> Result<()
             expected: "stack pointer",
             found: "writable data pointer",
         }),
+        RegType::MetaPtr { .. } => Err(VerifyError::TypeMismatch {
+            pc,
+            register: r.0,
+            expected: "stack pointer",
+            found: "metadata pointer",
+        }),
     }
 }
 
@@ -2954,7 +3229,8 @@ impl RegType {
             | Self::XdpMdPtr
             | Self::PacketPtr { .. }
             | Self::DataPtr { .. }
-            | Self::MutDataPtr { .. } => Range::Top,
+            | Self::MutDataPtr { .. }
+            | Self::MetaPtr { .. } => Range::Top,
             Self::NotInit => Range::Bottom,
         }
     }
@@ -4223,12 +4499,13 @@ mod tests {
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
     /// is 8, redirect is 23, redirect map is 51, csum diff is 28,
     /// csum replace is 10/11, xdp adjust head is 44, xdp adjust tail
-    /// is 65, redirect neigh is 152. The stale 43 stays dead so a
+    /// is 65, xdp adjust meta is 54, redirect neigh is 152. The stale
+    /// 43 stays dead so a
     /// typo'd id cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 65, 152] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 54, 65, 152] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");
@@ -4530,6 +4807,72 @@ mod tests {
         // No packet context rejects before the delta is even read.
         let mut bare = VerifierState::initial();
         bare.regs[2] = RegType::Scalar(Range::exact(-4));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
+            VerifyError::NoPacketContext { .. }
+        ));
+    }
+
+    /// Adjust-meta transfer: exact in-bounds delta updates the staged
+    /// metadata length and clobbers prior metadata pointers to `Top`;
+    /// `r0` is exact 0. Packet pointers deliberately survive (`data`
+    /// never moves). Everything else rejects with its own variant.
+    #[test]
+    fn adjust_meta_transfer() {
+        use ebpf_isa::insn::Insn;
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: 54 };
+        // Grow by 8 on a 54-byte packet: meta length 8, `r0` exact 0.
+        let mut state = VerifierState::initial_xdp(Some(54), Vec::new());
+        state.regs[2] = RegType::Scalar(Range::exact(-8));
+        state.regs[3] = RegType::MetaPtr { offset: Range::Interval { lo: 250, hi: 255 } };
+        state.regs[4] = RegType::PacketPtr { offset: Range::exact(10) };
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.meta_len, Some(8));
+        assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
+        // The pre-existing metadata pointer is stale (front moved) and
+        // degrades to `Top`, while the packet pointer survives (data
+        // never moves) — this asymmetry is the point of the helper.
+        assert_eq!(state.regs[3], RegType::Scalar(Range::Top));
+        assert_eq!(state.regs[4], RegType::PacketPtr { offset: Range::exact(10) });
+        // Context `+8` loads the top-anchored `data_meta`: 256 - 8.
+        let ctx_load = Insn::Load {
+            size: ebpf_isa::MemSize::W,
+            dst: ebpf_isa::Reg(5),
+            base: ebpf_isa::Reg(1),
+            offset: 8,
+        };
+        super::check_and_transfer(1, &ctx_load, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[5], RegType::MetaPtr { offset: Range::exact(248) });
+        // Shrink to exactly empty verifies (length 0).
+        let mut empty = VerifierState::initial_xdp(Some(54), Vec::new());
+        empty.meta_len = Some(8);
+        empty.regs[2] = RegType::Scalar(Range::exact(8));
+        super::check_and_transfer(0, &call, &mut empty, helpers).unwrap();
+        assert_eq!(empty.meta_len, Some(0));
+        // Non-exact, over-growth, and shrink-past-zero deltas reject.
+        for delta in [i64::MIN, -257, 1] {
+            let mut bad = VerifierState::initial_xdp(Some(54), Vec::new());
+            bad.regs[2] = RegType::Scalar(Range::Interval { lo: delta, hi: delta });
+            assert!(
+                matches!(
+                    super::check_and_transfer(0, &call, &mut bad, helpers).unwrap_err(),
+                    VerifyError::InvalidXdpAdjust { .. }
+                ),
+                "delta {delta} should reject"
+            );
+        }
+        // A ranged delta cannot name an exact length: rejects.
+        let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
+        fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -8, hi: 8 });
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
+            VerifyError::InvalidXdpAdjust { .. }
+        ));
+        // No packet context rejects before the delta is even read.
+        let mut bare = VerifierState::initial();
+        bare.regs[2] = RegType::Scalar(Range::exact(-8));
         assert!(matches!(
             super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
             VerifyError::NoPacketContext { .. }

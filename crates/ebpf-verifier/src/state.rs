@@ -387,6 +387,16 @@ pub enum RegType {
         /// Byte offset from the staged writable start.
         offset: Range,
     },
+    /// Pointer into the XDP metadata window below the packet.
+    ///
+    /// Window-relative offset: absolute address is `PACKET_BASE - 256 +
+    /// offset`, valid while `offset >= 256 - meta_len` (top-anchored, so
+    /// `data_meta` moves with adjusts). Same writable-region discipline
+    /// as [`RegType::MutDataPtr`]: loads span-check, stores accept.
+    MetaPtr {
+        /// Byte offset from the metadata window base.
+        offset: Range,
+    },
 }
 
 impl RegType {
@@ -431,6 +441,9 @@ impl RegType {
             (Self::MutDataPtr { offset: o1 }, Self::MutDataPtr { offset: o2 }) => {
                 Self::MutDataPtr { offset: o1.join(*o2) }
             }
+            (Self::MetaPtr { offset: o1 }, Self::MetaPtr { offset: o2 }) => {
+                Self::MetaPtr { offset: o1.join(*o2) }
+            }
             _ => Self::Scalar(Range::Top),
         }
     }
@@ -463,6 +476,7 @@ impl fmt::Display for RegType {
             Self::PacketPtr { offset } => write!(f, "pkt+{offset}"),
             Self::DataPtr { offset } => write!(f, "dat+{offset}"),
             Self::MutDataPtr { offset } => write!(f, "mdat+{offset}"),
+            Self::MetaPtr { offset } => write!(f, "meta+{offset}"),
         }
     }
 }
@@ -522,6 +536,10 @@ pub struct VerifierState {
     /// staged: writable loads and stores reject). Same discipline as
     /// `data_len`.
     pub writable_data_len: Option<usize>,
+    /// Valid XDP metadata bytes for bound checks (`None` = no packet
+    /// context: metadata loads and `adjust_meta` reject). Joins keep it
+    /// when both sides agree, like `packet_len`.
+    pub meta_len: Option<usize>,
 }
 
 impl VerifierState {
@@ -543,6 +561,7 @@ impl VerifierState {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            meta_len: None,
         }
     }
 
@@ -561,6 +580,7 @@ impl VerifierState {
             packet_len,
             data_len: None,
             writable_data_len: None,
+            meta_len: packet_len.map(|_| 0),
         }
     }
 
@@ -631,7 +651,8 @@ impl VerifierState {
         let data_len = if a.data_len == b.data_len { a.data_len } else { None };
         let writable_data_len =
             if a.writable_data_len == b.writable_data_len { a.writable_data_len } else { None };
-        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len }
+        let meta_len = if a.meta_len == b.meta_len { a.meta_len } else { None };
+        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len, meta_len }
     }
 
     /// Widen two states at a loop header: widen each scalar register,
@@ -655,6 +676,9 @@ impl VerifierState {
             (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
                 RegType::MutDataPtr { offset: o1.widen(*o2) }
             }
+            (RegType::MetaPtr { offset: o1 }, RegType::MetaPtr { offset: o2 }) => {
+                RegType::MetaPtr { offset: o1.widen(*o2) }
+            }
             _ => RegType::join(&old.regs[i], &new.regs[i]),
         });
 
@@ -667,7 +691,8 @@ impl VerifierState {
         } else {
             None
         };
-        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len }
+        let meta_len = if old.meta_len == new.meta_len { old.meta_len } else { None };
+        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len, meta_len }
     }
 
     /// Join `other` into `self` in place. Returns true if anything changed.
@@ -704,6 +729,11 @@ impl VerifierState {
             self.writable_data_len = None;
             changed = true;
         }
+        if self.meta_len != other.meta_len && self.meta_len.is_some() {
+            // Same immutable-configuration discipline as `packet_len`.
+            self.meta_len = None;
+            changed = true;
+        }
         changed
     }
 
@@ -725,6 +755,9 @@ impl VerifierState {
                 }
                 (RegType::MutDataPtr { offset: o1 }, RegType::MutDataPtr { offset: o2 }) => {
                     RegType::MutDataPtr { offset: o1.widen(*o2) }
+                }
+                (RegType::MetaPtr { offset: o1 }, RegType::MetaPtr { offset: o2 }) => {
+                    RegType::MetaPtr { offset: o1.widen(*o2) }
                 }
                 (
                     RegType::MapPtr { fd: f1, offset: o1 },

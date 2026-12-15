@@ -191,7 +191,7 @@ impl HelperRegistry {
     /// `bpf_redirect_neigh` = 152, `bpf_csum_diff` = 28,
     /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
     /// `bpf_xdp_adjust_head` = 44, `bpf_xdp_adjust_tail` = 65,
-    /// `bpf_loop` = 181).
+    /// `bpf_xdp_adjust_meta` = 54, `bpf_loop` = 181).
     /// Time and randomness are deterministic (a per-`Vm` tick and a
     /// fixed-seed xorshift), so runs are reproducible and agree across
     /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
@@ -215,6 +215,7 @@ impl HelperRegistry {
         r.insert(28, helper_csum_diff);
         r.insert(44, helper_xdp_adjust_head);
         r.insert(65, helper_xdp_adjust_tail);
+        r.insert(54, helper_xdp_adjust_meta);
         r
     }
 
@@ -612,6 +613,22 @@ fn helper_xdp_adjust_tail(vm: &mut Vm) -> StepResult {
     // statically, so accepted programs never land there; unverified
     // runs continue with the error code, never faulting.
     vm.regs[Reg(0)] = if vm.memory.packet_resize_tail(delta).is_ok() { 0 } else { -22 };
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_xdp_adjust_meta` (func 54): `r2` is the signed byte delta
+/// (negative pushes `data_meta` back, growing the metadata area with
+/// zeros; positive pulls it forward, shrinking it). `r1` is ignored
+/// (the machine never reads the context; redirect precedent — even
+/// `NotInit` passes). The packet itself never moves, only the window
+/// below it.
+fn helper_xdp_adjust_meta(vm: &mut Vm) -> StepResult {
+    let delta = i32::try_from(vm.regs[Reg(2)]).unwrap_or(i32::MAX);
+    // Kernel `EINVAL` on failure: the verifier proves bounds
+    // statically, so accepted programs never land there; unverified
+    // runs continue with the error code, never faulting.
+    vm.regs[Reg(0)] = if vm.memory.packet_resize_meta(delta).is_ok() { 0 } else { -22 };
     vm.pc += 1;
     StepResult::Continue
 }
@@ -1995,6 +2012,80 @@ mod tests {
         let (vm, outcome) = run_adjust_tail(-300, &[1, 2, 3, 4]);
         assert_eq!(outcome, Ok(-22));
         assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
+    }
+
+    /// `call 54` with `delta` on a packet of `content`; returns the
+    /// machine for post-run byte assertions.
+    fn run_adjust_meta(delta: i32, content: &[u8]) -> (Vm, RunOutcome) {
+        let prog = [w(0xb7, 2, 0, 0, delta), w(0x85, 0, 0, 0, 54), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        vm.install_xdp_packet(PacketBuffer::from(content.to_vec()));
+        let outcome = vm.run(10_000);
+        (vm, outcome)
+    }
+
+    #[test]
+    fn adjust_meta_grow_moves_data_meta() {
+        // `delta=-4` on `[1,2,3,4]`: exit 0, `data_meta` backs up 4,
+        // new bytes zero-filled, packet untouched.
+        let (vm, outcome) = run_adjust_meta(-4, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(
+            vm.read_guest_bytes(XDP_MD_BASE + 8, 4),
+            Ok(u32::try_from(PACKET_BASE - 4).expect("data_meta fits u32").to_le_bytes().to_vec())
+        );
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE - 4, 4), Ok(vec![0, 0, 0, 0]));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn adjust_meta_shrink_pulls_data_meta_forward() {
+        // Grow by 4 then shrink by 2 in one program: `data_meta` ends
+        // 2 below the packet, earlier bytes kept.
+        let prog = [
+            w(0xb7, 2, 0, 0, -4),
+            w(0x85, 0, 0, 0, 54),
+            w(0xb7, 2, 0, 0, 2),
+            w(0x85, 0, 0, 0, 54),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        vm.install_xdp_packet(PacketBuffer::from(vec![1, 2, 3, 4]));
+        assert_eq!(vm.run(10_000), Ok(0));
+        assert_eq!(
+            vm.read_guest_bytes(XDP_MD_BASE + 8, 4),
+            Ok(u32::try_from(PACKET_BASE - 2).expect("data_meta fits u32").to_le_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn adjust_meta_rejects_over_growth_and_shrink_past_zero() {
+        // Growth past the window and shrink past zero both fail with
+        // `-22`, leaving prior metadata staged.
+        let (vm, outcome) = run_adjust_meta(-257, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(-22));
+        assert_eq!(
+            vm.read_guest_bytes(XDP_MD_BASE + 8, 4),
+            Ok(u32::try_from(PACKET_BASE).expect("data_meta fits u32").to_le_bytes().to_vec())
+        );
+        let (vm, outcome) = run_adjust_meta(1, &[1, 2, 3, 4]);
+        assert_eq!(outcome, Ok(-22));
+        assert_eq!(vm.read_guest_bytes(PACKET_BASE, 4), Ok(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn adjust_meta_without_packet_is_einval() {
+        // No packet staged: `r0 = -22` like the head/tail siblings,
+        // never a silent success.
+        let prog = [w(0xb7, 2, 0, 0, -4), w(0x85, 0, 0, 0, 54), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        assert_eq!(vm.run(10_000), Ok(-22));
     }
 
     #[test]

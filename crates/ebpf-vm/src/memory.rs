@@ -13,7 +13,11 @@
 //!   access is [`MemError::NoPacket`].
 //! - XDP context (`xdp_md`): `[XDP_MD_BASE, XDP_MD_BASE + XDP_MD_LEN)`,
 //!   read-only, staged by [`MemoryView::set_packet`]: `data` (u32 LE) at
-//!   `+0`, `data_end` (u32 LE) at `+4`. `r1` points here on XDP entry.
+//!   `+0`, `data_end` (u32 LE) at `+4`, `data_meta` (u32 LE) at `+8`.
+//!   `r1` points here on XDP entry.
+//! - Metadata window: `[PACKET_BASE - 256, PACKET_BASE)`, writable, the
+//!   valid suffix grows/shrinks with `bpf_xdp_adjust_meta`; programs
+//!   reach it through the staged `data_meta` pointer.
 //! - Map scratch: `[MAP_SCRATCH_BASE, …)`, written by lookup hits.
 //! - Anything else: [`MemError::OutOfBounds`].
 //!
@@ -65,8 +69,17 @@ pub const MAP_SCRATCH_BASE: i64 = 0x3_0000;
 /// address on XDP entry; stores fault (read-only, like packet).
 pub const XDP_MD_BASE: i64 = 0x4_0000;
 
-/// Length of the staged `xdp_md` struct in bytes.
-pub const XDP_MD_LEN: usize = 8;
+/// Length of the staged `xdp_md` struct in bytes: `data` at `+0`,
+/// `data_end` at `+4`, `data_meta` at `+8` (all u32 LE, kernel order).
+pub const XDP_MD_LEN: usize = 12;
+
+/// Base of the XDP metadata window: the bytes below the packet.
+///
+/// Written out (rather than `PACKET_BASE - MAX_ADJUST_GROWTH`) because
+/// `classify` is `const` and the `usize`→`i64` conversion is not: 256
+/// is the [`MAX_ADJUST_GROWTH`] kernel-headroom bound, shared by the
+/// packet growth cap and the meta cap below.
+pub const META_BASE: i64 = PACKET_BASE - 256;
 
 /// Virtual address of staged read-only data (`.rodata`).
 ///
@@ -152,6 +165,9 @@ pub enum MemRegion {
     Packet,
     /// `[MAP_SCRATCH_BASE, …)` (length-checked on access).
     MapScratch,
+    /// `[PACKET_BASE - 256, PACKET_BASE)` (suffix-checked on access,
+    /// writable).
+    Meta,
     /// `[XDP_MD_BASE, XDP_MD_BASE + XDP_MD_LEN)`.
     XdpMd,
     /// `[RODATA_BASE, …)` (length-checked on access, read-only).
@@ -404,9 +420,10 @@ impl Default for StackMemory {
 ///
 /// Stack, optional packet buffer, XDP context, the map-value scratch area
 /// (written by `bpf_map_lookup_elem`, read by direct loads through the
-/// returned pointer), staged read-only data (`.rodata`), and staged
-/// writable data (`.data`/`.bss`, served by direct loads and stores
-/// through linked addresses).
+/// returned pointer), the XDP metadata window below the packet (grown by
+/// `bpf_xdp_adjust_meta`, reached through `data_meta`), staged read-only
+/// data (`.rodata`), and staged writable data (`.data`/`.bss`, served by
+/// direct loads and stores through linked addresses).
 #[derive(Debug, Clone)]
 pub struct MemoryView {
     stack: StackMemory,
@@ -414,6 +431,11 @@ pub struct MemoryView {
     stack_base: i64,
     packet: Option<PacketBuffer>,
     xdp_md: [u8; XDP_MD_LEN],
+    /// Metadata bytes; only the suffix `[256 - meta_len, 256)` is
+    /// valid, addressed at `[PACKET_BASE - 256, PACKET_BASE)`.
+    meta: [u8; MAX_ADJUST_GROWTH],
+    /// Valid metadata bytes (suffixed, top-anchored at `PACKET_BASE`).
+    meta_len: usize,
     map_scratch: Vec<u8>,
     rodata: Option<Vec<u8>>,
     data: Option<Vec<u8>>,
@@ -421,8 +443,8 @@ pub struct MemoryView {
 }
 
 impl Default for MemoryView {
-    /// Empty stack, no packet, zeroed `xdp_md`, empty scratch, no data,
-    /// alignment on.
+    /// Empty stack, no packet, zeroed `xdp_md`, empty meta, empty
+    /// scratch, no data, alignment on.
     fn default() -> Self {
         Self {
             stack: StackMemory::default(),
@@ -430,6 +452,8 @@ impl Default for MemoryView {
             stack_base: STACK_BASE,
             packet: None,
             xdp_md: [0u8; XDP_MD_LEN],
+            meta: [0u8; MAX_ADJUST_GROWTH],
+            meta_len: 0,
             map_scratch: Vec::new(),
             rodata: None,
             data: None,
@@ -461,10 +485,13 @@ impl MemoryView {
     /// reports [`MemError::StackOverflow`] rather than a generic fault.
     /// The frame-pointer value itself (`STACK_BASE`, one past the top)
     /// counts as stack-shaped for the same reason. Higher regions win over
-    /// lower ones (`Rodata` > `XdpMd` > `MapScratch` > `Packet`), so the bases never
-    /// overlap. Packet-shaped addresses classify as [`MemRegion::Packet`]
-    /// whether or not a packet is currently loaded; the access itself
-    /// reports [`MemError::NoPacket`] when unset. Scratch-shaped addresses
+    /// lower ones (`Rodata` > `XdpMd` > `MapScratch` > `Meta` > `Packet`),
+    /// so the bases never overlap. Packet-shaped addresses classify as
+    /// [`MemRegion::Packet`] whether or not a packet is currently loaded;
+    /// the access itself reports [`MemError::NoPacket`] when unset.
+    /// Meta-window addresses classify as [`MemRegion::Meta`]; the access
+    /// itself reports [`MemError::OutOfBounds`] past the valid suffix.
+    /// Scratch-shaped addresses
     /// classify as [`MemRegion::MapScratch`]; the access itself reports
     /// [`MemError::OutOfBounds`] past the latest lookup's value. Context
     /// addresses classify as [`MemRegion::XdpMd`]; past-the-struct reads
@@ -485,6 +512,8 @@ impl MemoryView {
             MemRegion::XdpMd
         } else if addr >= MAP_SCRATCH_BASE {
             MemRegion::MapScratch
+        } else if addr >= META_BASE && addr < PACKET_BASE {
+            MemRegion::Meta
         } else if addr >= PACKET_BASE {
             MemRegion::Packet
         } else {
@@ -495,12 +524,16 @@ impl MemoryView {
     /// Load a packet buffer into the view (replaces any previous one).
     ///
     /// Also stages the `xdp_md` context: `data = PACKET_BASE`,
-    /// `data_end = PACKET_BASE + len` (both u32 LE). Lengths that do not
-    /// fit `u32` saturate (unreachable for real packets; keeps this total).
+    /// `data_end = PACKET_BASE + len` (both u32 LE), and `data_meta =
+    /// PACKET_BASE` (empty metadata, kernel-consistent). Lengths that do
+    /// not fit `u32` saturate (unreachable for real packets; keeps this
+    /// total).
     pub fn set_packet(&mut self, packet: PacketBuffer) {
         let len = packet.len();
         self.packet = Some(packet);
+        self.meta_len = 0;
         self.refresh_xdp_md(len);
+        self.stage_data_meta();
     }
 
     /// Re-stage `data`/`data_end` after the packet length changes.
@@ -516,7 +549,51 @@ impl MemoryView {
             (u32::try_from(data).unwrap_or(u32::MAX), u32::try_from(end).unwrap_or(u32::MAX));
 
         self.xdp_md[..4].copy_from_slice(&data.to_le_bytes());
-        self.xdp_md[4..].copy_from_slice(&end.to_le_bytes());
+        self.xdp_md[4..8].copy_from_slice(&end.to_le_bytes());
+    }
+
+    /// Re-stage `data_meta` after the metadata length changes.
+    ///
+    /// `data_meta = PACKET_BASE - meta_len` (u32 LE): top-anchored, so
+    /// the pointer moves with `delta` like the kernel's. Called by
+    /// [`set_packet`](Self::set_packet) (empty meta) and
+    /// [`packet_resize_meta`](Self::packet_resize_meta).
+    fn stage_data_meta(&mut self) {
+        let meta = PACKET_BASE.saturating_sub(i64::try_from(self.meta_len).unwrap_or(i64::MAX));
+        // `PACKET_BASE` minus a capped length always fits `u32`.
+        let meta = u32::try_from(meta).unwrap_or(u32::MAX);
+        self.xdp_md[8..].copy_from_slice(&meta.to_le_bytes());
+    }
+
+    /// Resize the metadata window in place for `bpf_xdp_adjust_meta`:
+    /// positive `delta` pulls `data_meta` forward (shrinks), negative
+    /// pushes it back (grows, zero-filling the newly valid prefix).
+    /// Bounds mirror [`packet_resize`](Self::packet_resize)
+    /// (non-negative result, growth cap `len + MAX_ADJUST_GROWTH` is
+    /// not packet-relative here — the cap is the bare window size);
+    /// only the front moves, the packet is untouched.
+    pub(crate) fn packet_resize_meta(&mut self, delta: i32) -> Result<(), MemError> {
+        if self.packet.is_none() {
+            return Err(MemError::NoPacket);
+        }
+        let len = self.meta_len;
+        let new_len = i64::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_sub(i64::from(delta)))
+            .filter(|&l| l >= 0)
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l <= MAX_ADJUST_GROWTH);
+        let Some(new_len) = new_len else {
+            return Err(MemError::OutOfBounds { addr: PACKET_BASE, size: 2 });
+        };
+        if new_len > len {
+            // Growth exposes a previously-invalid prefix; zero it so
+            // programs never read stale metadata.
+            self.meta[MAX_ADJUST_GROWTH - new_len..MAX_ADJUST_GROWTH - len].fill(0);
+        }
+        self.meta_len = new_len;
+        self.stage_data_meta();
+        Ok(())
     }
 
     /// Resize the staged packet in place for `bpf_xdp_adjust_head`:
@@ -580,7 +657,7 @@ impl MemoryView {
         self.xdp_md = [0u8; XDP_MD_LEN];
     }
 
-    /// Raw `xdp_md` bytes (always 8 bytes; zeroed when no packet is loaded).
+    /// Raw `xdp_md` bytes (always 12 bytes; zeroed when no packet is loaded).
     #[must_use]
     pub const fn xdp_md(&self) -> &[u8; XDP_MD_LEN] {
         &self.xdp_md
@@ -678,6 +755,7 @@ impl MemoryView {
                 packet.load(addr, size, self.align_checks)
             }
             MemRegion::MapScratch => self.scratch_load(addr, size),
+            MemRegion::Meta => self.meta_load(addr, size),
             MemRegion::XdpMd => self.xdp_md_load(addr, size),
             MemRegion::Rodata => self.rodata_load(addr, size),
             MemRegion::Data => self.data_load(addr, size),
@@ -747,6 +825,15 @@ impl MemoryView {
                     return None;
                 }
                 Some(self.map_scratch[off..end].to_vec())
+            }
+            MemRegion::Meta => {
+                let floor = MAX_ADJUST_GROWTH - self.meta_len;
+                let off = addr.checked_sub(META_BASE).and_then(|o| usize::try_from(o).ok())?;
+                let end = off.checked_add(len)?;
+                if off < floor || end > MAX_ADJUST_GROWTH {
+                    return None;
+                }
+                Some(self.meta[off..end].to_vec())
             }
             MemRegion::XdpMd => {
                 let off = addr.checked_sub(XDP_MD_BASE).and_then(|o| usize::try_from(o).ok())?;
@@ -887,8 +974,9 @@ impl MemoryView {
     ///
     /// Packet, `xdp_md`, and staged read-only data are read-only: stores
     /// there report [`MemError::OutOfBounds`]. Scratch memory is writable
-    /// (it models a kernel map value obtained through lookup), as is
-    /// staged writable data (it models mutable `.data`/`.bss`). All other
+    /// (it models a kernel map value obtained through lookup), as is the
+    /// metadata suffix (grown by `bpf_xdp_adjust_meta`) and staged writable
+    /// data (it models mutable `.data`/`.bss`). All other
     /// error cases mirror [`load`](Self::load); a successful stack store
     /// marks the stack bytes initialized.
     ///
@@ -902,6 +990,7 @@ impl MemoryView {
                 self.stack.store(addr, size, value, self.align_checks, self.stack_base)
             }
             MemRegion::MapScratch => self.scratch_store(addr, size, value),
+            MemRegion::Meta => self.meta_store(addr, size, value),
             MemRegion::Data => self.data_store(addr, size, value),
             MemRegion::Packet | MemRegion::XdpMd | MemRegion::Rodata | MemRegion::Unknown => {
                 Err(MemError::OutOfBounds { addr, size: size.bytes() })
@@ -929,6 +1018,54 @@ impl MemoryView {
         };
 
         data[off..off + width].copy_from_slice(&le[..width]);
+        Ok(())
+    }
+
+    /// Metadata load: bounds then alignment (same diagnostic priority as
+    /// every other region). Only the valid suffix reads: `addr` must sit
+    /// at or above `data_meta` (`PACKET_BASE - meta_len`) with the whole
+    /// width inside the window; anything else (including the always-empty
+    /// window) is [`MemError::OutOfBounds`].
+    fn meta_load(&self, addr: i64, size: MemSize) -> Result<i64, MemError> {
+        let width = usize::from(size.bytes());
+        let floor = MAX_ADJUST_GROWTH - self.meta_len;
+        let off = addr
+            .checked_sub(META_BASE)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| {
+                o >= floor && o.checked_add(width).is_some_and(|end| end <= MAX_ADJUST_GROWTH)
+            })
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+
+        let mut v: i64 = 0;
+        for (i, b) in self.meta[off..off + width].iter().enumerate() {
+            v |= i64::from(*b) << (8 * i);
+        }
+        Ok(v)
+    }
+
+    /// Metadata store: same bounds-then-alignment order as the load path,
+    /// mutating the valid suffix in place. Out-of-suffix stores are
+    /// [`MemError::OutOfBounds`] (never a silent clamp).
+    fn meta_store(&mut self, addr: i64, size: MemSize, value: i64) -> Result<(), MemError> {
+        let width = usize::from(size.bytes());
+        let floor = MAX_ADJUST_GROWTH - self.meta_len;
+        let off = addr
+            .checked_sub(META_BASE)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| {
+                o >= floor && o.checked_add(width).is_some_and(|end| end <= MAX_ADJUST_GROWTH)
+            })
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+
+        let le = value.to_le_bytes();
+        self.meta[off..off + width].copy_from_slice(&le[..width]);
         Ok(())
     }
 
@@ -1112,9 +1249,11 @@ mod tests {
         // stores fault (read-only).
         assert_eq!(mem.load(XDP_MD_BASE, MemSize::Dw).unwrap(), 0);
         assert_matches!(mem.store(XDP_MD_BASE, MemSize::W, 1), Err(MemError::OutOfBounds { .. }));
-        assert_matches!(mem.load(XDP_MD_BASE + 8, MemSize::B), Err(MemError::OutOfBounds { .. }));
-        // Straddling the 8-byte struct faults before alignment is checked.
-        assert_matches!(mem.load(XDP_MD_BASE + 6, MemSize::W), Err(MemError::OutOfBounds { .. }));
+        // `+8` is `data_meta` now (12-byte struct): zeroed pre-packet.
+        assert_eq!(mem.load(XDP_MD_BASE + 8, MemSize::W).unwrap(), 0);
+        assert_matches!(mem.load(XDP_MD_BASE + 12, MemSize::B), Err(MemError::OutOfBounds { .. }));
+        // Straddling the 12-byte struct faults before alignment is checked.
+        assert_matches!(mem.load(XDP_MD_BASE + 10, MemSize::W), Err(MemError::OutOfBounds { .. }));
         // Misaligned in-bounds access faults (base is 8-aligned).
         assert_matches!(mem.load(XDP_MD_BASE + 1, MemSize::W), Err(MemError::Misaligned { .. }));
         assert_eq!(MemoryView::classify(XDP_MD_BASE), MemRegion::XdpMd);

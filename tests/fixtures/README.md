@@ -49,6 +49,7 @@ the raw decoder).
 | `xdp_ethertype_pass.bin` | 11 | `ldxw r2, [r1+0]; ldxw r3, [r1+4]; mov r4, r2; add r4, 14; jgt r4, r3, +2; ldxh r5, [r2+12]; jeq r5, 8, +2; mov r0, 1; exit; mov r0, 2; exit` | `XDP_PASS` (ipv4) / `XDP_DROP` (arp) | `xdp_md` loads, `PacketPtr` arithmetic, `data_end` guard, ethertype dispatch. Compares LE `8` (`htons(ETH_P_IP)` shape). Rejects on short packets (v0.10 Part A) |
 | `xdp_unguarded_access.bin` | 3 | `ldxw r2, [r1+0]; ldxh r0, [r2+100]; exit` | ❌ `PacketOutOfBounds` (offset 100, len 54) | Unguarded packet load (v0.10 Part A) |
 | `xdp_store_rejected.bin` | 3 | `ldxw r2, [r1+0]; stw [r2+0], 0; exit` | ❌ `PacketOutOfBounds` (read-only) | Packet store rejection (v0.10 Part A) |
+| `adjust_meta.bin` | 6 | `mov r2, -8; call 54; r3 = *(w *)(r1 + 8); *(w *)(r3 + 0) = 42; r0 = *(w *)(r3 + 0); exit` | `XDP_UNKNOWN` (42) | `bpf_xdp_adjust_meta` grows the metadata window by 8, `data_meta` roundtrip stores/loads 42; completes the adjust trio |
 | `opt_redundant.bin` | 6 | `mov r1, 10; mov r2, 20; mov r3, r1; add r3, r2; mov r0, r3; exit` | 30 (optimized: 2 insns, `mov r0, 30; exit`) | Fold + copy + DCE showcase (v0.10 Part B) |
 | `opt_copy_chain.bin` | 5 | `mov r1, 7; mov r2, r1; mov r3, r2; mov r0, r3; exit` | 7 (optimized: 2 insns) | Copy-propagation chain (v0.10 Part B) |
 | `opt_dead_code.bin` | 3 | `mov r0, 1; mov r1, 99 (dead); exit` | 1 (optimized: 2 insns) | Dead-def elimination (v0.10 Part B) |
