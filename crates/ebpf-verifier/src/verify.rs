@@ -1230,6 +1230,28 @@ impl HelperSignature for RdonlyCast {
     }
 }
 
+/// `bpf_get_current_pid_tgid` (func 14): pure, returns the fixed
+/// packed TGID/PID value shared with the VM.
+#[derive(Debug, Clone, Copy)]
+pub struct CurrentPidTgid;
+
+impl HelperSignature for CurrentPidTgid {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+        Ok(RegType::Scalar(Range::exact(ebpf_vm::PID_TGID_RESULT)))
+    }
+}
+
+/// `bpf_get_current_uid_gid` (func 15): pure, returns the fixed
+/// packed GID/UID value shared with the VM.
+#[derive(Debug, Clone, Copy)]
+pub struct CurrentUidGid;
+
+impl HelperSignature for CurrentUidGid {
+    fn effect(&self, _state: &mut VerifierState, _pc: usize) -> Result<RegType, VerifyError> {
+        Ok(RegType::Scalar(Range::exact(ebpf_vm::UID_GID_RESULT)))
+    }
+}
+
 /// Registry of known helper signatures, keyed by helper id.
 ///
 /// Zero-sized: lookups are a `match` over `&'static` instances, so there
@@ -1242,7 +1264,8 @@ impl HelperSignatureRegistry {
     /// Registry with the built-in helpers (map lookup/update/delete,
     /// tail call, prandom, ktime, printk, smp id, redirect, redirect
     /// map, csum diff, csum replace, xdp adjust head, xdp adjust tail,
-    /// redirect neigh).
+    /// redirect neigh, process identity, and the `bpf_rdonly_cast`
+    /// kfunc).
     #[must_use]
     pub const fn built_in() -> Self {
         Self
@@ -1269,6 +1292,8 @@ impl HelperSignatureRegistry {
         static REDIRECTMAP: RedirectMap = RedirectMap;
         static REDIRECTNEIGH: RedirectNeigh = RedirectNeigh;
         static RDONLYCAST: RdonlyCast = RdonlyCast;
+        static PIDTGID: CurrentPidTgid = CurrentPidTgid;
+        static UIDGID: CurrentUidGid = CurrentUidGid;
         match func {
             1 => Some(&LOOKUP),
             2 => Some(&UPDATE),
@@ -1278,6 +1303,8 @@ impl HelperSignatureRegistry {
             5 => Some(&KTIME),
             6 => Some(&PRINTK),
             8 => Some(&SMP),
+            14 => Some(&PIDTGID),
+            15 => Some(&UIDGID),
             23 => Some(&REDIRECT),
             51 => Some(&REDIRECTMAP),
             152 => Some(&REDIRECTNEIGH),
@@ -5009,17 +5036,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn identity_helper_signatures() {
+        let registry = super::HelperSignatureRegistry::built_in();
+        let mut state = VerifierState::initial();
+        let pid = registry.get(14).expect("pid/tgid helper registered");
+        let uid = registry.get(15).expect("uid/gid helper registered");
+        assert_eq!(
+            pid.effect(&mut state, 0).unwrap(),
+            RegType::Scalar(Range::exact(0x0000_1001_0000_0007))
+        );
+        assert_eq!(
+            uid.effect(&mut state, 0).unwrap(),
+            RegType::Scalar(Range::exact(0x0000_1002_0000_0008))
+        );
+    }
+
     /// Registered helper ids match the kernel uapi table
     /// (`linux/bpf.h`): prandom is 7 (43 is `skb_change_head`), smp id
     /// is 8, redirect is 23, redirect map is 51, csum diff is 28,
     /// csum replace is 10/11, xdp adjust head is 44, xdp adjust tail
-    /// is 65, xdp adjust meta is 54, redirect neigh is 152. The stale
+    /// is 65, xdp adjust meta is 54, redirect neigh is 152, pid/tgid
+    /// is 14, uid/gid is 15. The stale
     /// 43 stays dead so a
     /// typo'd id cannot silently revive the old numbering.
     #[test]
     fn helper_ids_match_kernel() {
         let registry = super::HelperSignatureRegistry::built_in();
-        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 23, 28, 44, 51, 54, 65, 152] {
+        for func in [1u32, 2, 3, 5, 6, 7, 8, 10, 11, 12, 14, 15, 23, 28, 44, 51, 54, 65, 152] {
             assert!(registry.get(func).is_some(), "helper {func} unregistered");
         }
         assert!(registry.get(43).is_none(), "stale prandom id still registered");

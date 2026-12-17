@@ -71,8 +71,9 @@ pub(crate) struct Liveness {
     pub(crate) starts: Vec<(usize, SsaValue)>,
     /// `(def, last-use)` per value id — see [`live_ranges`].
     pub(crate) ranges: Vec<(usize, usize)>,
-    /// Flat positions of call instructions in live blocks.
-    pub(crate) calls: Vec<usize>,
+    /// Flat positions of `r0`-clobbering instructions in live blocks
+    /// (calls and compare-exchange).
+    pub(crate) r0_clobbers: Vec<usize>,
 }
 
 impl Liveness {
@@ -81,22 +82,26 @@ impl Liveness {
         let uses = prog.reg_uses();
         let starts = prog.start_uses();
         let ranges = live_ranges_from(prog, &uses, &starts);
-        // Call sites (flat positions, live blocks only) gate `r0` homing:
-        // anything live across a call can never sit in `r0`. Block-ordered,
-        // so it stays a separate walk over live block ranges.
-        let mut calls = Vec::new();
+        // `r0` clobbers (flat positions, live blocks only) gate `r0`
+        // homing: calls and compare-exchange both overwrite physical
+        // `r0`. Block-ordered, so it stays a separate walk over live
+        // block ranges.
+        let mut r0_clobbers = Vec::new();
         for node in prog.graph.node_indices() {
             let bb = &prog.graph[node];
             if !bb.live {
                 continue;
             }
             for (i, insn) in prog.insns[bb.start..bb.end].iter().enumerate() {
-                if matches!(insn, SsaInsn::Call { .. } | SsaInsn::SubCall { .. }) {
-                    calls.push(bb.start + i);
+                if matches!(
+                    insn,
+                    SsaInsn::Call { .. } | SsaInsn::SubCall { .. } | SsaInsn::Cmpxchg { .. }
+                ) {
+                    r0_clobbers.push(bb.start + i);
                 }
             }
         }
-        Self { uses, starts, ranges, calls }
+        Self { uses, starts, ranges, r0_clobbers }
     }
 }
 
@@ -201,11 +206,12 @@ pub(crate) fn cyclic_blocks(prog: &SsaProgram) -> Vec<bool> {
     cyclic
 }
 
-/// Whether `r0` may home a version with this range: only when no call
-/// sits strictly inside (calls overwrite `r0`, so anything live across
-/// one can never sit there).
-fn r0_available(calls: &[usize], start: usize, end: usize) -> bool {
-    !calls.iter().any(|&call| start < call && call < end)
+/// Whether `r0` may home a version with this range. Calls and
+/// compare-exchange overwrite physical `r0`, so a value still live at
+/// such an instruction (including one whose last use is there) cannot
+/// sit in `r0`; a value defined by that instruction can.
+fn r0_available(clobbers: &[usize], start: usize, end: usize) -> bool {
+    !clobbers.iter().any(|&clobber| start < clobber && clobber <= end)
 }
 
 /// Allocate homes for every used version.
@@ -305,17 +311,18 @@ pub(crate) fn allocate(prog: &SsaProgram, live: &Liveness) -> Result<Allocation,
 
     let mut order: Vec<usize> = (0..count).filter(|&id| used[id] && homes[id].is_none()).collect();
     order.sort_by_key(|&id| ranges[id].0);
-    let calls = &live.calls;
+    let r0_clobbers = &live.r0_clobbers;
     for id in order {
         let (start, end) = ranges[id];
         active.retain(|&(_, active_end, _)| active_end > start);
 
         let free = |home: Reg| active.iter().all(|&(live, _, _)| live != home);
-        let allowed = |home: Reg| free(home) && (home != Reg(0) || r0_available(calls, start, end));
+        let allowed =
+            |home: Reg| free(home) && (home != Reg(0) || r0_available(r0_clobbers, start, end));
         let value_of = |id: usize| u32::try_from(id).ok().map(SsaValue);
         let mut chosen =
             value_of(id).and_then(|value| coalesce_phi_home(prog, &homes, &active, value));
-        if chosen.is_some_and(|home| home == Reg(0) && !r0_available(calls, start, end)) {
+        if chosen.is_some_and(|home| home == Reg(0) && !r0_available(r0_clobbers, start, end)) {
             chosen = None;
         }
         // BinOp results reuse their left operand's home (lowering emits
@@ -323,7 +330,7 @@ pub(crate) fn allocate(prog: &SsaProgram, live: &Liveness) -> Result<Allocation,
         if chosen.is_none() {
             chosen = value_of(id)
                 .and_then(|value| coalesce_binop_lhs(prog, &homes, &active, ranges, value, start))
-                .filter(|&home| home != Reg(0) || r0_available(calls, start, end));
+                .filter(|&home| home != Reg(0) || r0_available(r0_clobbers, start, end));
         }
         if chosen.is_none() {
             chosen = arg_prefs[id].iter().find_map(|&pref| {
@@ -350,7 +357,7 @@ pub(crate) fn allocate(prog: &SsaProgram, live: &Liveness) -> Result<Allocation,
 /// Without it, straight-line programs at the pressure limit (for example
 /// nine live constants plus an accumulator) spill past the pool. `r10`
 /// results never reuse (writes there are ignored); call liveness is the
-/// caller's check, which owns `calls`.
+/// caller's check, which owns `r0_clobbers`.
 fn coalesce_binop_lhs(
     prog: &SsaProgram,
     homes: &[Option<Reg>],

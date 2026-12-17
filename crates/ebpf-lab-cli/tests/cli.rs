@@ -787,6 +787,24 @@ fn verify_and_run_btf_typed_map() {
 }
 
 #[test]
+fn run_identity_helpers() {
+    let pid = fixture("identity_pid_tgid.bin").to_string_lossy().into_owned();
+    let ids = fixture("identity_uid_gid.bin").to_string_lossy().into_owned();
+    let out = run_ok(&["disasm", &pid]);
+    assert!(out.contains("call 14"), "out: {out}");
+    let out = run_ok(&["disasm", &ids]);
+    assert!(out.contains("call 15"), "out: {out}");
+    for path in [&pid, &ids] {
+        let out = run_ok(&["verify", path]);
+        assert!(out.contains("verified:"), "out: {out}");
+    }
+    let out = run_ok(&["run", &pid]);
+    assert!(out.contains("exit: 4104"), "out: {out}");
+    let out = run_ok(&["run", &ids]);
+    assert!(out.contains("exit: 4106"), "out: {out}");
+}
+
+#[test]
 fn verify_and_run_kfunc_and_map_value() {
     let maps = fixture("maps_kfunc.json").to_string_lossy().into_owned();
     let kfunc = fixture("kfunc_rdonly_cast.o").to_string_lossy().into_owned();

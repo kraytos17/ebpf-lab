@@ -109,6 +109,41 @@ fn optimize_bytes(bytes: &[u8]) -> Option<Vec<ebpf_isa::Insn>> {
 
 const STEPS: usize = 100_000;
 
+/// Build raw program bytes from `(opcode, dst, src, offset, imm)` words.
+fn raw_words(words: &[(u8, u8, u8, i16, i32)]) -> Vec<u8> {
+    words
+        .iter()
+        .flat_map(|&(opcode, dst, src, offset, imm)| {
+            ebpf_isa::RawInsn { opcode, regs: (src << 4) | dst, offset, imm }.to_bytes()
+        })
+        .collect()
+}
+
+/// Regression: a `Cmpxchg` source whose last use is that clobber must not
+/// be homed to `r0`. The stale `r0` value changed the compared word and
+/// made optimization diverge from the original run.
+#[test]
+fn cmpxchg_r0_clobber_keeps_source_distinct() {
+    let bytes = raw_words(&[
+        (0x62, 10, 0, -8, 6),
+        (0xbf, 0, 3, 0, 0),
+        (0xb7, 5, 0, 0, 99),
+        (0xc3, 10, 5, -8, 241),
+        (0x61, 4, 10, -8, 0),
+        (0xc3, 10, 2, -8, 241),
+        (0x61, 6, 10, -8, 0),
+        (0xbf, 0, 0, 9264, 0),
+        (0x0f, 0, 4, 0, 0),
+        (0x0f, 0, 6, 0, 0),
+        (0x95, 0, 0, 0, 0),
+    ]);
+    let insns = ebpf_isa::decode_program(&bytes).unwrap();
+    let expected = Vm::new_with_builtins(insns).run(STEPS);
+    let lowered = optimize_bytes(&bytes).expect("program lowers");
+    let actual = Vm::new_with_builtins(lowered).run(STEPS);
+    assert!(same_outcome(&actual, &expected), "{actual:?} != {expected:?}");
+}
+
 #[test]
 fn plain_fixtures_agree() {
     for name in [
@@ -126,6 +161,8 @@ fn plain_fixtures_agree() {
         "helper_ktime.bin",
         "helper_printk.bin",
         "helper_smp.bin",
+        "identity_pid_tgid.bin",
+        "identity_uid_gid.bin",
         "uninit_read.bin",
         "misaligned.bin",
         "join_uninit.bin",

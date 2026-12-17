@@ -33,6 +33,8 @@ const ACCEPT_FIXTURES: &[&str] = &[
     "helper_ktime",
     "helper_printk",
     "helper_smp",
+    "identity_pid_tgid",
+    "identity_uid_gid",
     "endian",
 ];
 

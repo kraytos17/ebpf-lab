@@ -39,6 +39,14 @@ use thiserror::Error;
 
 pub use maps::{MapDesc, MapError, MapStore, MapType};
 
+/// Deterministic packed result of `bpf_get_current_pid_tgid`: TGID
+/// `0x1001` in the high word, PID `7` in the low word.
+pub const PID_TGID_RESULT: i64 = 0x0000_1001_0000_0007;
+
+/// Deterministic packed result of `bpf_get_current_uid_gid`: GID
+/// `0x1002` in the high word, UID `8` in the low word.
+pub const UID_GID_RESULT: i64 = 0x0000_1002_0000_0008;
+
 /// Lab-local synthetic helper id for `bpf_rdonly_cast`.
 ///
 /// The ELF linker patches kfunc calls to this id; the kernel BTF id is
@@ -194,15 +202,17 @@ impl HelperRegistry {
     /// `bpf_map_delete_elem` = 3, `bpf_tail_call` = 12) plus the pure
     /// helpers (`bpf_ktime_get_ns` = 5, `bpf_trace_printk` = 6,
     /// `bpf_get_prandom_u32` = 7, `bpf_get_smp_processor_id` = 8,
+    /// `bpf_get_current_pid_tgid` = 14, `bpf_get_current_uid_gid` = 15,
     /// `bpf_redirect` = 23, `bpf_redirect_map` = 51,
     /// `bpf_redirect_neigh` = 152, `bpf_csum_diff` = 28,
     /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
     /// `bpf_xdp_adjust_head` = 44, `bpf_xdp_adjust_tail` = 65,
     /// `bpf_xdp_adjust_meta` = 54, `bpf_loop` = 181, and the kfunc
     /// `bpf_rdonly_cast` = 1001 (lab-local synthetic id).
-    /// Time and randomness are deterministic (a per-`Vm` tick and a
-    /// fixed-seed xorshift), so runs are reproducible and agree across
-    /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
+    /// Time, randomness, and process identity are deterministic (a
+    /// per-`Vm` tick, a fixed-seed xorshift, and fixed lab identities),
+    /// so runs are reproducible and agree across optimization. Ids
+    /// follow the kernel uapi table (`linux/bpf.h`).
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -213,6 +223,8 @@ impl HelperRegistry {
         r.insert(6, helper_trace_printk);
         r.insert(7, helper_get_prandom_u32);
         r.insert(8, helper_get_smp_processor_id);
+        r.insert(14, helper_current_pid_tgid);
+        r.insert(15, helper_current_uid_gid);
         r.insert(10, helper_l3_csum_replace);
         r.insert(11, helper_l4_csum_replace);
         r.insert(12, helper_tail_call);
@@ -444,6 +456,23 @@ fn helper_bpf_loop(vm: &mut Vm) -> StepResult {
 fn helper_ktime_get_ns(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = i64::try_from(vm.clock).unwrap_or(i64::MAX);
     vm.clock = vm.clock.wrapping_add(1);
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_get_current_pid_tgid` (func 14): returns a fixed packed TGID/PID.
+///
+/// The lab has no host process context; the constant is part of the
+/// verifier/VM contract, not a real credential.
+fn helper_current_pid_tgid(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = PID_TGID_RESULT;
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_get_current_uid_gid` (func 15): returns a fixed packed GID/UID.
+fn helper_current_uid_gid(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = UID_GID_RESULT;
     vm.pc += 1;
     StepResult::Continue
 }
@@ -2306,6 +2335,24 @@ mod tests {
         let insns = decode_program(&bytes).expect("test prog decodes");
         let mut vm = Vm::new_with_builtins(insns);
         assert_eq!(vm.run(10_000), Ok(-22));
+    }
+
+    #[test]
+    fn current_pid_tgid_returns_packed_identity() {
+        let prog = [w(0x85, 0, 0, 0, 14), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        assert_eq!(vm.run(10_000), Ok(PID_TGID_RESULT));
+    }
+
+    #[test]
+    fn current_uid_gid_returns_packed_identity() {
+        let prog = [w(0x85, 0, 0, 0, 15), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        assert_eq!(vm.run(10_000), Ok(UID_GID_RESULT));
     }
 
     #[test]

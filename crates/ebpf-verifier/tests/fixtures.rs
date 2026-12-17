@@ -78,6 +78,8 @@ fn accepts_valid_fixtures() {
         "helper_prandom.bin",
         "helper_ktime.bin",
         "helper_printk.bin",
+        "identity_pid_tgid.bin",
+        "identity_uid_gid.bin",
         "endian.bin",
     ] {
         verify_fixture(name).unwrap_or_else(|e| panic!("{name} should verify: {e}"));
