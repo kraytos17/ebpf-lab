@@ -68,6 +68,9 @@ pub struct VerifyConfig {
     /// Loads through their offsets get member-precise bounds; sections
     /// without a layout keep length-only checks.
     pub rodata_layouts: Vec<DataLayout>,
+    /// Valid lengths of staged direct map-value snapshots, indexed by fd.
+    /// Empty means no direct map values are staged.
+    pub map_value_fds: Vec<(i32, usize)>,
     /// BTF layouts of typed globals in the staged writable image.
     /// Same discipline as [`Self::rodata_layouts`].
     pub writable_data_layouts: Vec<DataLayout>,
@@ -93,6 +96,7 @@ impl Default for VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -126,6 +130,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -143,6 +148,7 @@ impl VerifyConfig {
             packet_len: Some(packet_len),
             data_len: None,
             writable_data_len: None,
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -160,6 +166,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: Some(data_len),
             writable_data_len: None,
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -178,6 +185,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: Some(writable_data_len),
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -195,6 +203,7 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            map_value_fds: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: Some(max_loop_steps),
@@ -777,7 +786,8 @@ fn map_fd_in(state: &VerifierState, reg: Reg, pc: usize) -> Result<Option<i64>, 
         | RegType::PacketPtr { .. }
         | RegType::DataPtr { .. }
         | RegType::MutDataPtr { .. }
-        | RegType::MetaPtr { .. } => Err(VerifyError::TypeMismatch {
+        | RegType::MetaPtr { .. }
+        | RegType::MapValuePtr { .. } => Err(VerifyError::TypeMismatch {
             pc,
             register: reg.0,
             expected: "scalar file descriptor",
@@ -809,7 +819,8 @@ const fn map_value_fd(
         | RegType::PacketPtr { .. }
         | RegType::DataPtr { .. }
         | RegType::MutDataPtr { .. }
-        | RegType::MetaPtr { .. } => Ok(None),
+        | RegType::MetaPtr { .. }
+        | RegType::MapValuePtr { .. } => Ok(None),
     }
 }
 
@@ -891,6 +902,8 @@ fn check_meta_key(
 /// its span fits. Everything else keeps the [`ensure_stack_ptr`]
 /// errors (nullability still rejects at key position — only
 /// dereference refines it away).
+// Every readable region's key-span proof lives in this one match.
+#[allow(clippy::too_many_lines)]
 fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Result<(), VerifyError> {
     let width = u8::try_from(size).map_err(|_| VerifyError::StackOverflow { pc })?;
     match state.regs[r.index()].clone() {
@@ -964,6 +977,30 @@ fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Resul
             Ok(())
         }
         RegType::MetaPtr { offset } => check_meta_key(state, offset, size, width, pc),
+        RegType::MapValuePtr { fd, offset } => {
+            let value_size = state
+                .map_value_lens
+                .get(usize::try_from(fd).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(0);
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::MapValueOutOfBounds {
+                    pc,
+                    fd: i64::from(fd),
+                    offset: i32::MAX,
+                    size: width,
+                    value_size,
+                });
+            };
+            span_in(lo, hi, size, value_size).map_err(|off| VerifyError::MapValueOutOfBounds {
+                pc,
+                fd: i64::from(fd),
+                offset: off,
+                size: width,
+                value_size,
+            })?;
+            Ok(())
+        }
         RegType::MapPtr { fd, offset } => {
             let Some(desc) = map_desc(state, fd) else {
                 return Err(VerifyError::BadMapFd { pc, fd });
@@ -1172,6 +1209,27 @@ impl HelperSignature for RedirectNeigh {
     }
 }
 
+/// `bpf_rdonly_cast` kfunc: pointer identity. The lab has no BTF-typed
+/// pointer qualifiers, so the abstract transfer preserves `r1`'s type;
+/// the VM returns the same register value.
+#[derive(Debug, Clone, Copy)]
+pub struct RdonlyCast;
+
+impl HelperSignature for RdonlyCast {
+    fn effect(&self, state: &mut VerifierState, pc: usize) -> Result<RegType, VerifyError> {
+        match &state.regs[Reg(1).index()] {
+            RegType::NotInit => Err(VerifyError::UninitRegister { pc, reg: 1 }),
+            RegType::Scalar(_) => Err(VerifyError::TypeMismatch {
+                pc,
+                register: 1,
+                expected: "pointer",
+                found: "scalar",
+            }),
+            ty => Ok(ty.clone()),
+        }
+    }
+}
+
 /// Registry of known helper signatures, keyed by helper id.
 ///
 /// Zero-sized: lookups are a `match` over `&'static` instances, so there
@@ -1210,6 +1268,7 @@ impl HelperSignatureRegistry {
         static TAILCALL: TailCall = TailCall;
         static REDIRECTMAP: RedirectMap = RedirectMap;
         static REDIRECTNEIGH: RedirectNeigh = RedirectNeigh;
+        static RDONLYCAST: RdonlyCast = RdonlyCast;
         match func {
             1 => Some(&LOOKUP),
             2 => Some(&UPDATE),
@@ -1228,6 +1287,7 @@ impl HelperSignatureRegistry {
             44 => Some(&ADJUSTHEAD),
             65 => Some(&ADJUSTTAIL),
             54 => Some(&ADJUSTMETA),
+            ebpf_vm::KFUNC_RDONLY_CAST_ID => Some(&RDONLYCAST),
             _ => None,
         }
     }
@@ -1475,6 +1535,15 @@ fn verify_from(
 
     entry_state.data_len = config.data_len;
     entry_state.writable_data_len = config.writable_data_len;
+    entry_state.map_value_lens =
+        vec![0; usize::try_from(ebpf_vm::maps::MAX_MAP_FD).unwrap_or(0) + 1];
+    for (fd, len) in &config.map_value_fds {
+        if let Some(slot) = usize::try_from(*fd).ok()
+            && let Some(dst) = entry_state.map_value_lens.get_mut(slot)
+        {
+            *dst = *len;
+        }
+    }
     entry_state.rodata_layouts.clone_from(&config.rodata_layouts);
     entry_state.writable_data_layouts.clone_from(&config.writable_data_layouts);
     states[entry] = Some(entry_state);
@@ -1721,6 +1790,7 @@ fn verify_subprogram_call(
     entry.packet_len = caller.packet_len;
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
+    entry.map_value_lens.clone_from(&caller.map_value_lens);
     entry.rodata_layouts.clone_from(&caller.rodata_layouts);
     entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     for (reg, ty) in caller.regs.iter().enumerate().take(6).skip(1) {
@@ -1862,6 +1932,7 @@ fn verify_loop_call(
     entry.packet_len = caller.packet_len;
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
+    entry.map_value_lens.clone_from(&caller.map_value_lens);
     entry.rodata_layouts.clone_from(&caller.rodata_layouts);
     entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     entry.regs[1] = RegType::Scalar(Range::Interval { lo: 0, hi });
@@ -2347,7 +2418,20 @@ fn classify_linked_imm(state: &VerifierState, imm: i64) -> RegType {
         let len_i64 = i64::try_from(len).ok()?;
         (off >= 0 && off < len_i64).then(|| RegType::DataPtr { offset: Range::exact(off) })
     });
-    writable_ptr.or(data_ptr).unwrap_or_else(|| RegType::Scalar(Range::exact(imm)))
+    writable_ptr
+        .or(data_ptr)
+        .or_else(|| {
+            state.map_value_lens.iter().enumerate().find_map(|(fd, &len)| {
+                let base = ebpf_vm::memory::MAP_VALUE_BASE
+                    + i64::try_from(fd.checked_mul(ebpf_vm::memory::MAP_VALUE_STRIDE)?).ok()?;
+                let end = base.checked_add(i64::try_from(len).ok()?)?;
+                (imm >= base && imm < end).then(|| RegType::MapValuePtr {
+                    fd: i32::try_from(fd).unwrap_or(i32::MAX),
+                    offset: Range::exact(imm - base),
+                })
+            })
+        })
+        .unwrap_or_else(|| RegType::Scalar(Range::exact(imm)))
 }
 
 /// Check one instruction and transfer the abstract state.
@@ -2521,7 +2605,12 @@ fn check_and_transfer(
             }
         }
         Insn::Load { size, dst, base, offset } => {
-            if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
+            if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
+                check_map_value_direct_bounds(state, fd, base_off, *offset, *size, pc)?;
+                if !dst.is_frame_ptr() {
+                    state.regs[dst.index()] = RegType::Scalar(Range::Top);
+                }
+            } else if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
                 // Map value memory: the VM serves it from scratch, so an
                 // in-bounds read succeeds; the descriptor bounds the
                 // combined base-plus-immediate span.
@@ -2590,7 +2679,18 @@ fn check_and_transfer(
                 Operand::Reg(r) => ensure_init(state, *r, pc)?,
                 Operand::Imm(_) => {}
             }
-            if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
+            if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
+                let start = match base_off {
+                    Range::Interval { lo, .. } => lo.saturating_add(i64::from(*offset)),
+                    Range::Bottom | Range::Top => i64::MAX,
+                };
+                return Err(VerifyError::MapValueReadOnlyStore {
+                    pc,
+                    fd,
+                    offset: i32::try_from(start).unwrap_or(i32::MAX),
+                    size: size.bytes(),
+                });
+            } else if let Some((fd, base_off)) = map_value_fd(state, *base, pc)? {
                 // Scratch is always readable/writable; the descriptor
                 // bounds the combined span and alignment still matches
                 // the VM.
@@ -2833,6 +2933,55 @@ fn check_map_value_bounds(
     // without stride tracking — fail closed, not silent.
     if width_i64 > 1 && (lo != hi || lo.rem_euclid(width_i64) != 0) {
         return Err(VerifyError::MisalignedAccess { pc, offset: report(), size: size.bytes() });
+    }
+    Ok(())
+}
+
+/// Check a direct map-value load against the staged snapshot length.
+///
+/// Uses the same `span_in`/`MapValueOutOfBounds` shape as lookup-derived
+/// map pointers, then the same alignment rule (bounds before alignment).
+/// `Bottom` offsets (dead branches) pass.
+fn check_map_value_direct_bounds(
+    state: &VerifierState,
+    fd: i32,
+    base_off: Range,
+    offset: i16,
+    size: MemSize,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let fd_usize = usize::try_from(fd).unwrap_or(usize::MAX);
+    let value_size = state.map_value_lens.get(fd_usize).copied().unwrap_or(0);
+    let out_of_bounds = || VerifyError::MapValueOutOfBounds {
+        pc,
+        fd: i64::from(fd),
+        offset: i32::from(offset),
+        size: size.bytes(),
+        value_size,
+    };
+    if matches!(base_off, Range::Bottom) {
+        return Ok(());
+    }
+    let Range::Interval { lo, hi } = base_off else {
+        return Err(out_of_bounds());
+    };
+    let span = Range::Interval { lo, hi } + Range::exact(i64::from(offset));
+    let Range::Interval { lo: start, hi: end } = span else {
+        return Err(out_of_bounds());
+    };
+    let report = i32::try_from(start).unwrap_or(i32::MAX);
+    span_in(start, end, usize::from(size.bytes()), value_size).map_err(|off| {
+        VerifyError::MapValueOutOfBounds {
+            pc,
+            fd: i64::from(fd),
+            offset: off,
+            size: size.bytes(),
+            value_size,
+        }
+    })?;
+    let width = i64::from(size.bytes());
+    if width > 1 && (start != end || start.rem_euclid(width) != 0) {
+        return Err(VerifyError::MisalignedAccess { pc, offset: report, size: size.bytes() });
     }
     Ok(())
 }
@@ -3312,6 +3461,12 @@ const fn ensure_stack_ptr(state: &VerifierState, r: Reg, pc: usize) -> Result<()
             expected: "stack pointer",
             found: "metadata pointer",
         }),
+        RegType::MapValuePtr { .. } => Err(VerifyError::TypeMismatch {
+            pc,
+            register: r.0,
+            expected: "stack pointer",
+            found: "map value pointer",
+        }),
     }
 }
 
@@ -3361,7 +3516,8 @@ impl RegType {
             | Self::PacketPtr { .. }
             | Self::DataPtr { .. }
             | Self::MutDataPtr { .. }
-            | Self::MetaPtr { .. } => Range::Top,
+            | Self::MetaPtr { .. }
+            | Self::MapValuePtr { .. } => Range::Top,
             Self::NotInit => Range::Bottom,
         }
     }
@@ -3772,6 +3928,55 @@ mod tests {
         assert_eq!(
             super::check_and_transfer(0, &load, &mut state, helpers).unwrap_err(),
             VerifyError::NoDataContext { pc: 0 }
+        );
+    }
+
+    /// The kfunc signature is pointer identity; direct map values are
+    /// read-only snapshots bounded by `value_size`.
+    #[test]
+    fn kfunc_and_direct_map_value() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{MemSize, Operand, Reg};
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let call = Insn::Call { func: ebpf_vm::KFUNC_RDONLY_CAST_ID };
+        let mut state = VerifierState::initial();
+        state.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
+        assert_eq!(state.regs[0], RegType::MapPtr { fd: 1, offset: Range::exact(0) });
+        let mut scalar = VerifierState::initial();
+        scalar.regs[1] = RegType::Scalar(Range::exact(0));
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut scalar, helpers).unwrap_err(),
+            VerifyError::TypeMismatch { .. }
+        ));
+        let mut bare = VerifierState::initial();
+        assert!(matches!(
+            super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
+            VerifyError::UninitRegister { .. }
+        ));
+
+        let mut state = VerifierState::initial();
+        state.map_value_lens = vec![0, 8];
+        state.regs[1] = RegType::MapValuePtr { fd: 1, offset: Range::exact(0) };
+        let load = Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset: 0 };
+        super::check_and_transfer(0, &load, &mut state, helpers).unwrap();
+        let past = Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset: 8 };
+        assert!(matches!(
+            super::check_and_transfer(0, &past, &mut state, helpers).unwrap_err(),
+            VerifyError::MapValueOutOfBounds { .. }
+        ));
+        let store = Insn::Store { size: MemSize::W, base: Reg(1), offset: 0, src: Operand::Imm(0) };
+        assert!(matches!(
+            super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
+            VerifyError::MapValueReadOnlyStore { .. }
+        ));
+
+        let addr = ebpf_vm::memory::MAP_VALUE_BASE
+            + i64::try_from(ebpf_vm::memory::MAP_VALUE_STRIDE).unwrap();
+        assert_eq!(
+            super::classify_linked_imm(&state, addr),
+            RegType::MapValuePtr { fd: 1, offset: Range::exact(0) }
         );
     }
 

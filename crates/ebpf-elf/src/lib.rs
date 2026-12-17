@@ -296,6 +296,12 @@ pub struct ElfProgram {
 pub const R_BPF_64_64: u32 = 1;
 /// Raw ELF `r_type` for 32-bit BPF relocations (`R_BPF_64_32`, not map-fd shaped).
 pub const R_BPF_64_32: u32 = 10;
+/// `src_reg` on `BPF_CALL` for a kfunc call (`BPF_PSEUDO_KFUNC_CALL`).
+pub const KFUNC_SRC_REG: u8 = 2;
+/// `src_reg` on `ld_imm_dw` for direct map-value access.
+pub const MAP_VALUE_SRC_REG: u8 = 2;
+/// Lab-local synthetic helper id for the only modeled kfunc.
+pub const KFUNC_RDONLY_CAST_ID: u32 = 1001;
 
 impl ElfProgram {
     /// Resolves this program's CO-RE relocations against target BTF.
@@ -347,6 +353,125 @@ impl ElfProgram {
         }
         self.core_relocations.clear();
         Ok(count)
+    }
+
+    /// Patch a kfunc `BPF_CALL` to the lab's synthetic helper id.
+    ///
+    /// The local BTF record validates the function shape when present;
+    /// the name itself selects the only modeled kfunc. The call keeps
+    /// its pseudo source nibble — no decoded instruction changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError::UnsupportedKfunc`] for an unknown name or
+    /// shape, [`ElfError::UnsupportedReloc`] for a non-call slot, and
+    /// [`ElfError::RelocOutOfBounds`] for a bad offset.
+    pub fn resolve_kfunc_relocs(
+        &mut self,
+        btf: Option<&Btf>,
+        kfunc_calls: &mut Vec<(usize, u32, String)>,
+    ) -> Result<(), ElfError> {
+        for reloc in &self.relocations {
+            let Some(symbol) = reloc.symbol.as_deref() else {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: None,
+                });
+            };
+            if symbol != "bpf_rdonly_cast" {
+                return Err(ElfError::UnsupportedKfunc {
+                    symbol: symbol.to_string(),
+                    offset: reloc.offset,
+                });
+            }
+            if let Some(btf) = btf {
+                let function = btf
+                    .types
+                    .iter()
+                    .find(|ty| ty.kind == BtfKind::Func && ty.name == symbol)
+                    .ok_or_else(|| ElfError::UnsupportedKfunc {
+                        symbol: symbol.to_string(),
+                        offset: reloc.offset,
+                    })?;
+                if !matches!(btf.resolve_type(function.size_or_type), Ok(ty) if ty.kind == BtfKind::FuncProto)
+                {
+                    return Err(ElfError::UnsupportedKfunc {
+                        symbol: symbol.to_string(),
+                        offset: reloc.offset,
+                    });
+                }
+            }
+            let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
+            if self.bytes.get(first) != Some(&ebpf_isa::opcode::JMP_CALL) {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: Some(symbol.to_string()),
+                });
+            }
+            let [a, b, c, d] =
+                i32::try_from(KFUNC_RDONLY_CAST_ID).unwrap_or(i32::MAX).to_le_bytes();
+            // Clang emits a plain helper-call source nibble for `__ksym`;
+            // make the raw bytes carry the kernel's pseudo-kfunc form.
+            let dst = self.bytes[first + 1] & 0x0F;
+            self.bytes[first + 1] = (KFUNC_SRC_REG << 4) | dst;
+            self.bytes[first + 4..first + 8].copy_from_slice(&[a, b, c, d]);
+            kfunc_calls.push((
+                decoded_pc(&self.bytes, first),
+                KFUNC_RDONLY_CAST_ID,
+                symbol.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Patch a `BPF_PSEUDO_MAP_VALUE` `ld_imm_dw` with fd and value offset.
+    ///
+    /// Both halves are written: the low word holds the map fd (the same
+    /// table map-FD relocations use), the high word the in-place offset
+    /// into the value. The pseudo source nibble is intentionally kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError::UnresolvedMapValueSymbol`] for an unknown
+    /// map, [`ElfError::UnsupportedReloc`] for a non-pseudo slot, and
+    /// [`ElfError::RelocOutOfBounds`] for a bad offset.
+    pub fn resolve_map_value_relocs(
+        &mut self,
+        map_fds: &std::collections::HashMap<String, i32>,
+        map_value_relocs: &mut Vec<(usize, i32, i32)>,
+    ) -> Result<(), ElfError> {
+        for reloc in &self.relocations {
+            let Some(symbol) = reloc.symbol.as_deref() else {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: None,
+                });
+            };
+            let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
+            if first + 2 * ebpf_isa::RawInsn::SIZE > self.bytes.len()
+                || self.bytes.get(first) != Some(&ebpf_isa::opcode::LD_IMM_DW)
+                || self.bytes.get(first + 1).is_none_or(|b| *b >> 4 != MAP_VALUE_SRC_REG)
+            {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: Some(symbol.to_string()),
+                });
+            }
+            let fd = map_fds.get(symbol).ok_or_else(|| ElfError::UnresolvedMapValueSymbol {
+                symbol: symbol.to_string(),
+                offset: reloc.offset,
+            })?;
+            let offset =
+                i32::from_le_bytes(self.bytes[first + 4..first + 8].try_into().unwrap_or([0; 4]));
+            self.bytes[first + 4..first + 8].copy_from_slice(&fd.to_le_bytes());
+            self.bytes[first + 12..first + 16].copy_from_slice(&offset.to_le_bytes());
+            map_value_relocs.push((decoded_pc(&self.bytes, first), *fd, offset));
+        }
+        Ok(())
     }
 
     /// Patches map-fd `ld_imm_dw` immediates in `self.bytes` in place.
@@ -1138,14 +1263,19 @@ impl ElfProgram {
     ///     text_sections: Vec::new(),
     ///     writable_data_sections: Vec::new(),
     /// };
-    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new(), &mut Vec::new()).unwrap();
+    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), None).unwrap();
     /// ```
+    // Seven sidecar/table parameters are the link-time contract; keep them explicit.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_all_relocs(
         &mut self,
         map_fds: &std::collections::HashMap<String, i32>,
         data: &std::collections::HashMap<String, (i64, usize)>,
         calls: &mut Vec<usize>,
         func_entries: &mut Vec<usize>,
+        kfunc_calls: &mut Vec<(usize, u32, String)>,
+        map_value_relocs: &mut Vec<(usize, i32, i32)>,
+        btf: Option<&Btf>,
     ) -> Result<(), ElfError> {
         for reloc in &self.relocations {
             if let Some(symbol) = reloc.symbol.as_ref()
@@ -1163,19 +1293,33 @@ impl ElfProgram {
 
         let calls_len = calls.len();
         let funcs_len = func_entries.len();
+        let kfuncs_len = kfunc_calls.len();
+        let map_values_len = map_value_relocs.len();
         let all = std::mem::take(&mut self.relocations);
         let saved = all.clone();
+        let (kfunc_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
+            all.into_iter().partition(|reloc| is_kfunc_reloc(&self.bytes, reloc));
+        let (map_value_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
+            rest.into_iter().partition(|reloc| is_map_value_reloc(&self.bytes, reloc));
         let (call_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
-            all.into_iter().partition(|reloc| is_call_reloc(&self.bytes, reloc, map_fds, data));
+            rest.into_iter().partition(|reloc| is_call_reloc(&self.bytes, reloc, map_fds, data));
         let (func_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
             rest.into_iter().partition(|reloc| is_func_reloc(&self.bytes, reloc, map_fds, data));
         let (map_rs, data_rs): (Vec<Relocation>, Vec<Relocation>) = rest
             .into_iter()
             .partition(|reloc| !reloc.symbol.as_ref().is_some_and(|s| data.contains_key(s)));
 
-        self.relocations = map_rs;
+        self.relocations = kfunc_rs;
         let outcome = self
-            .resolve_map_relocs(map_fds)
+            .resolve_kfunc_relocs(btf, kfunc_calls)
+            .and_then(|()| {
+                self.relocations = map_value_rs;
+                self.resolve_map_value_relocs(map_fds, map_value_relocs)
+            })
+            .and_then(|()| {
+                self.relocations = map_rs;
+                self.resolve_map_relocs(map_fds)
+            })
             .and_then(|()| {
                 self.relocations = data_rs;
                 self.resolve_data_relocs(data)
@@ -1191,9 +1335,63 @@ impl ElfProgram {
         if outcome.is_err() {
             calls.truncate(calls_len);
             func_entries.truncate(funcs_len);
+            kfunc_calls.truncate(kfuncs_len);
+            map_value_relocs.truncate(map_values_len);
         }
         outcome
     }
+}
+
+/// Convert a byte relocation offset to a validated first-slot offset.
+fn reloc_slot_offset(offset: u64, len: usize) -> Result<usize, ElfError> {
+    const SLOT_SIZE: u64 = ebpf_isa::RawInsn::SIZE as u64;
+    let invalid = || ElfError::RelocOutOfBounds { offset, len };
+    let slot = u64::try_from(len)
+        .ok()
+        .and_then(|len| (offset < len).then_some(offset))
+        .ok_or_else(invalid)?;
+    if !slot.is_multiple_of(SLOT_SIZE) {
+        return Err(invalid());
+    }
+    usize::try_from(slot).map_err(|_| invalid())
+}
+
+/// Map a raw slot offset to the decoded instruction index: a `ld_imm_dw`
+/// occupies two slots but one `Insn`. Cold path (link-time only).
+const fn decoded_pc(bytes: &[u8], first: usize) -> usize {
+    let mut offset = 0;
+    let mut pc = 0;
+    while offset < bytes.len() {
+        let wide = bytes[offset] == ebpf_isa::opcode::LD_IMM_DW;
+        let width = if wide { 2 } else { 1 } * ebpf_isa::RawInsn::SIZE;
+        if offset <= first && first < offset.saturating_add(width) {
+            return pc;
+        }
+        offset = offset.saturating_add(width);
+        pc += 1;
+    }
+    first / ebpf_isa::RawInsn::SIZE
+}
+
+/// A kfunc call targets a `BPF_CALL` slot with an `R_BPF_64_32`
+/// relocation. Clang emits `src_reg = 1` for an `__ksym`
+/// declaration; the resolver patches it to `BPF_PSEUDO_KFUNC_CALL`.
+fn is_kfunc_reloc(bytes: &[u8], reloc: &Relocation) -> bool {
+    reloc.symbol.as_deref() == Some("bpf_rdonly_cast")
+        && reloc.r_type == Some(R_BPF_64_32)
+        && usize::try_from(reloc.offset)
+            .ok()
+            .and_then(|off| bytes.get(off..off + 2))
+            .is_some_and(|slot| slot[0] == ebpf_isa::opcode::JMP_CALL)
+}
+
+/// A direct map-value load keeps `src_reg = 2` on a `ld_imm_dw` slot.
+fn is_map_value_reloc(bytes: &[u8], reloc: &Relocation) -> bool {
+    reloc.symbol.is_some()
+        && reloc.r_type == Some(R_BPF_64_64)
+        && usize::try_from(reloc.offset).ok().and_then(|off| bytes.get(off..off + 2)).is_some_and(
+            |slot| slot[0] == ebpf_isa::opcode::LD_IMM_DW && slot[1] >> 4 == MAP_VALUE_SRC_REG,
+        )
 }
 
 /// Detects raw `BPF_PSEUDO_CALL` slots before decode discards the source nibble.
@@ -1308,6 +1506,23 @@ pub enum ElfError {
         /// Byte offset of the relocation in the section.
         offset: u64,
     },
+    /// Kfunc relocation whose name is not a supported BTF function.
+    #[error("unsupported kfunc `{symbol}` at offset {offset}")]
+    UnsupportedKfunc {
+        /// Kfunc name from the relocation target.
+        symbol: String,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+    /// Direct map-value relocation whose symbol matches no descriptor.
+    #[error("unresolved map value symbol `{symbol}` at offset {offset}")]
+    UnresolvedMapValueSymbol {
+        /// Map symbol name from the relocation target.
+        symbol: String,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+
     /// Data relocation whose symbol matches no captured section.
     #[error("unresolved data section `{symbol}` at offset {offset}")]
     UnresolvedDataSymbol {
@@ -2125,7 +2340,16 @@ mod tests {
         let data =
             std::collections::HashMap::from([(".rodata".to_string(), (0x5_0000i64, 20usize))]);
         let mut calls = Vec::new();
-        prog.resolve_all_relocs(&fds(), &data, &mut calls, &mut Vec::new()).unwrap();
+        prog.resolve_all_relocs(
+            &fds(),
+            &data,
+            &mut calls,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(&prog.bytes[4..8], &[1, 0, 0, 0]);
         assert_eq!(calls, []);
         assert_eq!(&prog.bytes[20..24], &[0x04, 0x00, 0x05, 0x00]);
@@ -2141,7 +2365,16 @@ mod tests {
         let data = std::collections::HashMap::from([("both".to_string(), (0x5_0000i64, 20usize))]);
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&maps, &data, &mut calls, &mut Vec::new()).unwrap_err(),
+            prog.resolve_all_relocs(
+                &maps,
+                &data,
+                &mut calls,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            )
+            .unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_64),
@@ -2151,6 +2384,83 @@ mod tests {
         assert_eq!(calls, []);
         // … and the list survives the failure too.
         assert_eq!(prog.relocations.len(), 1);
+    }
+
+    /// A kfunc call (`src_reg 2`) plus `exit`, with its BTF symbol.
+    fn kfunc_prog(symbol: &str) -> ElfProgram {
+        ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x85, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset: 0,
+                symbol: Some(symbol.to_string()),
+                kind: 0,
+                r_type: Some(R_BPF_64_32),
+                addend: 0,
+            }],
+            data_sections: Vec::new(),
+            core_relocations: Vec::new(),
+            text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
+        }
+    }
+
+    /// A `BPF_PSEUDO_MAP_VALUE` `ld_imm64 r1, 4` plus `exit`.
+    fn map_value_prog(symbol: &str) -> ElfProgram {
+        ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x18, 0x21, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset: 0,
+                symbol: Some(symbol.to_string()),
+                kind: 0,
+                r_type: Some(R_BPF_64_64),
+                addend: 4,
+            }],
+            data_sections: Vec::new(),
+            core_relocations: Vec::new(),
+            text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_kfunc_reloc_patches_synthetic_id() {
+        let mut prog = kfunc_prog("bpf_rdonly_cast");
+        let mut calls = Vec::new();
+        prog.resolve_kfunc_relocs(None, &mut calls).unwrap();
+        assert_eq!(calls, vec![(0, KFUNC_RDONLY_CAST_ID, "bpf_rdonly_cast".to_string())]);
+        assert_eq!(&prog.bytes[4..8], &1001i32.to_le_bytes());
+        assert_eq!(prog.bytes[1], 0x20);
+        let mut bad = kfunc_prog("bpf_unknown");
+        assert!(matches!(
+            bad.resolve_kfunc_relocs(None, &mut Vec::new()).unwrap_err(),
+            ElfError::UnsupportedKfunc { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_map_value_reloc_patches_both_halves() {
+        let mut prog = map_value_prog("my_map");
+        let mut relocs = Vec::new();
+        prog.resolve_map_value_relocs(&fds(), &mut relocs).unwrap();
+        assert_eq!(relocs, vec![(0, 1, 4)]);
+        assert_eq!(&prog.bytes[4..8], &1i32.to_le_bytes());
+        assert_eq!(&prog.bytes[12..16], &4i32.to_le_bytes());
+        assert_eq!(prog.bytes[1], 0x21);
+        let mut bad = map_value_prog("nope");
+        assert!(matches!(
+            bad.resolve_map_value_relocs(&fds(), &mut Vec::new()).unwrap_err(),
+            ElfError::UnresolvedMapValueSymbol { .. }
+        ));
     }
 
     /// One `call -1` (pseudo-call source bit) plus `exit`, with a `.text`
@@ -2224,7 +2534,16 @@ mod tests {
             writable_data_sections: Vec::new(),
         };
         let mut calls = Vec::new();
-        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut Vec::new()).unwrap();
+        prog.resolve_all_relocs(
+            &fds(),
+            &data_table(),
+            &mut calls,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(calls, vec![0]);
         // The callee appends at decoded index 2, patched absolute
         // (the `0x01` placeholder immediate is overwritten, not added to).
@@ -2376,8 +2695,16 @@ mod tests {
         let mut prog = call_prog(0, Some("my_map"), Some(R_BPF_64_32));
         let mut calls = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut Vec::new())
-                .unwrap_err(),
+            prog.resolve_all_relocs(
+                &fds(),
+                &data_table(),
+                &mut calls,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            )
+            .unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_32),
@@ -2426,7 +2753,16 @@ mod tests {
         let mut prog = func_prog(".text", ".text");
         let mut calls = Vec::new();
         let mut funcs = Vec::new();
-        prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut funcs).unwrap();
+        prog.resolve_all_relocs(
+            &fds(),
+            &data_table(),
+            &mut calls,
+            &mut funcs,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(calls, []);
         assert_eq!(funcs, vec![2]);
         assert_eq!(&prog.bytes[4..8], &[2, 0, 0, 0]);
@@ -2441,7 +2777,16 @@ mod tests {
         let mut calls = Vec::new();
         let mut funcs = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&fds(), &data_table(), &mut calls, &mut funcs).unwrap_err(),
+            prog.resolve_all_relocs(
+                &fds(),
+                &data_table(),
+                &mut calls,
+                &mut funcs,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            )
+            .unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_64),
@@ -2461,7 +2806,16 @@ mod tests {
         let mut calls = Vec::new();
         let mut funcs = Vec::new();
         assert_eq!(
-            prog.resolve_all_relocs(&maps, &data_table(), &mut calls, &mut funcs).unwrap_err(),
+            prog.resolve_all_relocs(
+                &maps,
+                &data_table(),
+                &mut calls,
+                &mut funcs,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            )
+            .unwrap_err(),
             ElfError::UnsupportedReloc {
                 offset: 0,
                 r_type: Some(R_BPF_64_64),

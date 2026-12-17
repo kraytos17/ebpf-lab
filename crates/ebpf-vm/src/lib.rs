@@ -38,9 +38,16 @@ use maps::build_stores;
 use thiserror::Error;
 
 pub use maps::{MapDesc, MapError, MapStore, MapType};
+
+/// Lab-local synthetic helper id for `bpf_rdonly_cast`.
+///
+/// The ELF linker patches kfunc calls to this id; the kernel BTF id is
+/// not used because the lab models one kfunc with a fixed identity
+/// transfer. Keep in sync with `ebpf_elf::KFUNC_RDONLY_CAST_ID`.
+pub const KFUNC_RDONLY_CAST_ID: u32 = 1001;
 pub use memory::{
-    DATA_BASE, MAP_SCRATCH_BASE, MemError, MemRegion, MemoryView, PACKET_BASE, PacketBuffer,
-    RODATA_BASE, STACK_BASE, STACK_SIZE, XDP_MD_BASE, XDP_MD_LEN,
+    DATA_BASE, MAP_SCRATCH_BASE, MAP_VALUE_BASE, MAP_VALUE_STRIDE, MemError, MemRegion, MemoryView,
+    PACKET_BASE, PacketBuffer, RODATA_BASE, STACK_BASE, STACK_SIZE, XDP_MD_BASE, XDP_MD_LEN,
 };
 pub use xdp::{XdpAction, annotate_packet_load, parse_eth, parse_ipv4, run_xdp};
 
@@ -191,7 +198,8 @@ impl HelperRegistry {
     /// `bpf_redirect_neigh` = 152, `bpf_csum_diff` = 28,
     /// `bpf_l3_csum_replace` = 10, `bpf_l4_csum_replace` = 11,
     /// `bpf_xdp_adjust_head` = 44, `bpf_xdp_adjust_tail` = 65,
-    /// `bpf_xdp_adjust_meta` = 54, `bpf_loop` = 181).
+    /// `bpf_xdp_adjust_meta` = 54, `bpf_loop` = 181, and the kfunc
+    /// `bpf_rdonly_cast` = 1001 (lab-local synthetic id).
     /// Time and randomness are deterministic (a per-`Vm` tick and a
     /// fixed-seed xorshift), so runs are reproducible and agree across
     /// optimization. Ids follow the kernel uapi table (`linux/bpf.h`).
@@ -216,6 +224,7 @@ impl HelperRegistry {
         r.insert(44, helper_xdp_adjust_head);
         r.insert(65, helper_xdp_adjust_tail);
         r.insert(54, helper_xdp_adjust_meta);
+        r.insert(KFUNC_RDONLY_CAST_ID, helper_rdonly_cast);
         r
     }
 
@@ -435,6 +444,15 @@ fn helper_bpf_loop(vm: &mut Vm) -> StepResult {
 fn helper_ktime_get_ns(vm: &mut Vm) -> StepResult {
     vm.regs[Reg(0)] = i64::try_from(vm.clock).unwrap_or(i64::MAX);
     vm.clock = vm.clock.wrapping_add(1);
+    vm.pc += 1;
+    StepResult::Continue
+}
+
+/// `bpf_rdonly_cast` kfunc: pointer identity. The lab has no BTF-typed
+/// pointer qualifiers, so the cast returns `r1` unchanged; the verifier
+/// models the same transfer.
+fn helper_rdonly_cast(vm: &mut Vm) -> StepResult {
+    vm.regs[Reg(0)] = vm.regs[Reg(1)];
     vm.pc += 1;
     StepResult::Continue
 }
@@ -927,6 +945,17 @@ impl Vm {
     /// relocations against [`RODATA_BASE`] plus the section offset.
     pub fn install_rodata(&mut self, data: Vec<u8>) {
         self.memory.set_rodata(data);
+    }
+
+    /// Stage one snapshot per direct map-value descriptor.
+    ///
+    /// Only the first initial value per map is modeled: the linker's
+    /// pseudo map-value address names `map[0]`. Helper maps remain the
+    /// authoritative runtime state; direct snapshots are read-only.
+    pub fn install_map_values(&mut self, descs: &[MapDesc]) {
+        for desc in descs {
+            self.memory.stage_map_value(desc);
+        }
     }
 
     /// Stage writable data (`.data`/`.bss` from the object file).
@@ -2277,6 +2306,67 @@ mod tests {
         let insns = decode_program(&bytes).expect("test prog decodes");
         let mut vm = Vm::new_with_builtins(insns);
         assert_eq!(vm.run(10_000), Ok(-22));
+    }
+
+    #[test]
+    fn rdonly_cast_returns_first_argument() {
+        let prog = [
+            w(0xb7, 1, 0, 0, 42),
+            w(0x85, 0, 0, 0, i32::try_from(KFUNC_RDONLY_CAST_ID).expect("kfunc id fits i32")),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        let bytes: Vec<u8> = prog.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        assert_eq!(vm.run(10_000), Ok(42));
+    }
+
+    #[test]
+    fn direct_map_value_load_and_readonly_store() {
+        use std::collections::BTreeMap;
+        let desc = MapDesc {
+            fd: 1,
+            map_type: MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 4,
+            initial: BTreeMap::from([(vec![0u8; 4], vec![10, 0, 0, 0, 20, 0, 0, 0])]),
+            name: None,
+            btf_value: None,
+        };
+        let addr = MAP_VALUE_BASE + i64::try_from(MAP_VALUE_STRIDE).expect("stride fits i64") + 4;
+        let le = addr.to_le_bytes();
+        let wide = [
+            ebpf_isa::RawInsn {
+                opcode: 0x18,
+                regs: 0x21,
+                offset: 0,
+                imm: i32::from_le_bytes([le[0], le[1], le[2], le[3]]),
+            }
+            .to_bytes(),
+            ebpf_isa::RawInsn {
+                opcode: 0,
+                regs: 0,
+                offset: 0,
+                imm: i32::from_le_bytes([le[4], le[5], le[6], le[7]]),
+            }
+            .to_bytes(),
+        ];
+        let load = [wide[0], wide[1], w(0x61, 0, 1, 0, 0), w(0x95, 0, 0, 0, 0)];
+        let bytes: Vec<u8> = load.iter().flatten().copied().collect();
+        let insns = decode_program(&bytes).expect("test prog decodes");
+        let mut vm = Vm::new_with_builtins(insns);
+        vm.install_map_values(&[desc]);
+        assert_eq!(vm.run(10_000), Ok(20));
+        let base = MAP_VALUE_BASE + i64::try_from(MAP_VALUE_STRIDE).expect("stride fits i64");
+        assert_eq!(
+            vm.memory.load(base + 8, MemSize::W),
+            Err(MemError::OutOfBounds { addr: base + 8, size: 4 })
+        );
+        assert_eq!(
+            vm.memory.store(base, MemSize::W, 1),
+            Err(MemError::ReadOnlyRegion { addr: base, size: 4 })
+        );
     }
 
     #[test]

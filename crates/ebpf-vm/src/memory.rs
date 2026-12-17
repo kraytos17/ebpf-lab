@@ -25,6 +25,7 @@
 //! [`MemoryView::align_checks`] is enabled (the default); disable it to
 //! model targets with unaligned-access relaxation.
 
+use crate::maps::{MAX_MAP_FD, MapDesc};
 use ebpf_isa::MemSize;
 use thiserror::Error;
 
@@ -99,6 +100,16 @@ pub const RODATA_BASE: i64 = 0x5_0000;
 /// to in-bounds addresses succeed and mutate the staged bytes.
 pub const DATA_BASE: i64 = 0x6_0000;
 
+/// Virtual base of read-only direct map-value snapshots.
+///
+/// One [`MAP_VALUE_STRIDE`]-byte slot per fd; the CLI rejects descriptors
+/// whose value is larger. Stores are rejected: helper-based map state is
+/// authoritative, so a direct snapshot must never drift from it.
+pub const MAP_VALUE_BASE: i64 = 0x7_0000;
+
+/// Slot width for one staged direct map value.
+pub const MAP_VALUE_STRIDE: usize = 256;
+
 /// Require natural alignment for multi-byte accesses.
 #[inline]
 fn check_alignment(addr: i64, size: MemSize) -> Result<(), MemError> {
@@ -144,6 +155,15 @@ pub enum MemError {
     /// Packet-range access with no packet loaded.
     #[error("packet access with no packet loaded")]
     NoPacket,
+    /// Store through a read-only region (packet, staged data, or direct
+    /// map-value snapshot).
+    #[error("read-only {size}-byte store at address {addr:#x}")]
+    ReadOnlyRegion {
+        /// Faulting virtual address.
+        addr: i64,
+        /// Access width in bytes.
+        size: u8,
+    },
     /// Multi-byte access at a naturally-unaligned address.
     #[error("misaligned {size}-byte access at address {addr:#x} (needs {align}-byte alignment)")]
     Misaligned {
@@ -174,6 +194,8 @@ pub enum MemRegion {
     Rodata,
     /// `[DATA_BASE, …)` (length-checked on access, writable).
     Data,
+    /// `[MAP_VALUE_BASE, …)` (per-fd value-length checked, read-only).
+    MapValue,
     /// Outside every known region.
     Unknown,
 }
@@ -437,6 +459,10 @@ pub struct MemoryView {
     /// Valid metadata bytes (suffixed, top-anchored at `PACKET_BASE`).
     meta_len: usize,
     map_scratch: Vec<u8>,
+    /// Direct map-value snapshots, one 256-byte slot per fd.
+    map_value_bytes: Vec<u8>,
+    /// Valid byte length of each fd's staged value.
+    map_value_lens: Vec<usize>,
     rodata: Option<Vec<u8>>,
     data: Option<Vec<u8>>,
     align_checks: bool,
@@ -455,6 +481,11 @@ impl Default for MemoryView {
             meta: [0u8; MAX_ADJUST_GROWTH],
             meta_len: 0,
             map_scratch: Vec::new(),
+            map_value_bytes: vec![
+                0u8;
+                (usize::try_from(MAX_MAP_FD).unwrap_or(0) + 1) * MAP_VALUE_STRIDE
+            ],
+            map_value_lens: vec![0; usize::try_from(MAX_MAP_FD).unwrap_or(0) + 1],
             rodata: None,
             data: None,
             align_checks: true,
@@ -504,6 +535,8 @@ impl MemoryView {
     pub const fn classify(addr: i64) -> MemRegion {
         if addr >= STACK_REGION_LOW && addr <= STACK_BASE {
             MemRegion::Stack
+        } else if addr >= MAP_VALUE_BASE {
+            MemRegion::MapValue
         } else if addr >= DATA_BASE {
             MemRegion::Data
         } else if addr >= RODATA_BASE {
@@ -710,6 +743,42 @@ impl MemoryView {
         self.data = Some(data);
     }
 
+    /// Stage one descriptor's initial value bytes at its fd slot.
+    ///
+    /// Only the first `BTreeMap` entry is modeled: direct map-value
+    /// relocations name `map[0]`, matching the JSON boundary contract.
+    /// The slot stays read-only at the VM layer; helper maps remain the
+    /// authoritative state.
+    pub(crate) fn stage_map_value(&mut self, desc: &MapDesc) {
+        let Some(fd) = usize::try_from(desc.fd).ok() else { return };
+        let Some(slot) = fd.checked_mul(MAP_VALUE_STRIDE) else { return };
+        let Some(lens) = self.map_value_lens.get_mut(fd) else { return };
+        *lens = desc.value_size;
+        let Some(bytes) = self.map_value_bytes.get_mut(slot..slot + desc.value_size) else {
+            return;
+        };
+        bytes.fill(0);
+        if let Some((_, initial)) = desc.initial.iter().next()
+            && let Some(dst) = bytes.get_mut(..initial.len().min(desc.value_size))
+        {
+            dst.copy_from_slice(&initial[..dst.len()]);
+        }
+    }
+
+    /// Valid value length of an fd's staged snapshot (0 when absent).
+    #[must_use]
+    pub fn map_value_len(&self, fd: usize) -> usize {
+        self.map_value_lens.get(fd).copied().unwrap_or(0)
+    }
+
+    /// Split a direct map-value address into `(fd, byte offset, length)`.
+    fn value_at(addr: i64) -> Option<(usize, usize)> {
+        let off = usize::try_from(addr.checked_sub(MAP_VALUE_BASE)?).ok()?;
+        let fd = off / MAP_VALUE_STRIDE;
+        let byte = off % MAP_VALUE_STRIDE;
+        (fd <= usize::try_from(MAX_MAP_FD).ok()?).then_some((fd, byte))
+    }
+
     /// Length of the staged writable data (0 when nothing is staged).
     #[must_use]
     pub fn data_len(&self) -> usize {
@@ -755,6 +824,7 @@ impl MemoryView {
                 packet.load(addr, size, self.align_checks)
             }
             MemRegion::MapScratch => self.scratch_load(addr, size),
+            MemRegion::MapValue => self.map_value_load(addr, size),
             MemRegion::Meta => self.meta_load(addr, size),
             MemRegion::XdpMd => self.xdp_md_load(addr, size),
             MemRegion::Rodata => self.rodata_load(addr, size),
@@ -860,6 +930,16 @@ impl MemoryView {
                     return None;
                 }
                 Some(data[off..end].to_vec())
+            }
+            MemRegion::MapValue => {
+                let (fd, byte) = Self::value_at(addr)?;
+                let valid = self.map_value_len(fd);
+                let end = byte.checked_add(len)?;
+                if end > valid {
+                    return None;
+                }
+                let off = fd.checked_mul(MAP_VALUE_STRIDE)?.checked_add(byte)?;
+                self.map_value_bytes.get(off..off + len).map(<[u8]>::to_vec)
             }
             MemRegion::Unknown => None,
         }
@@ -991,6 +1071,7 @@ impl MemoryView {
             }
             MemRegion::MapScratch => self.scratch_store(addr, size, value),
             MemRegion::Meta => self.meta_store(addr, size, value),
+            MemRegion::MapValue => Err(MemError::ReadOnlyRegion { addr, size: size.bytes() }),
             MemRegion::Data => self.data_store(addr, size, value),
             MemRegion::Packet | MemRegion::XdpMd | MemRegion::Rodata | MemRegion::Unknown => {
                 Err(MemError::OutOfBounds { addr, size: size.bytes() })
@@ -1019,6 +1100,32 @@ impl MemoryView {
 
         data[off..off + width].copy_from_slice(&le[..width]);
         Ok(())
+    }
+
+    /// Direct map-value load: per-fd length before alignment, like every
+    /// other region. The snapshot is fully initialized by construction.
+    fn map_value_load(&self, addr: i64, size: MemSize) -> Result<i64, MemError> {
+        let width = usize::from(size.bytes());
+        let (fd, byte) = Self::value_at(addr)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        let len = self.map_value_len(fd);
+        let base = fd
+            .checked_mul(MAP_VALUE_STRIDE)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        let off = base
+            .checked_add(byte)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if byte.checked_add(width).is_none_or(|end| end > len) {
+            return Err(MemError::OutOfBounds { addr, size: size.bytes() });
+        }
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+        let mut v: i64 = 0;
+        for (i, b) in self.map_value_bytes[off..off + width].iter().enumerate() {
+            v |= i64::from(*b) << (8 * i);
+        }
+        Ok(v)
     }
 
     /// Metadata load: bounds then alignment (same diagnostic priority as

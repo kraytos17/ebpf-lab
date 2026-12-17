@@ -397,6 +397,18 @@ pub enum RegType {
         /// Byte offset from the metadata window base.
         offset: Range,
     },
+    /// Pointer into a read-only direct map-value snapshot.
+    ///
+    /// Absolute address is `MAP_VALUE_BASE + fd * MAP_VALUE_STRIDE +
+    /// offset`; `offset` is bounded by the descriptor's `value_size`.
+    /// Loads fit one value; stores are rejected so helper map state
+    /// stays authoritative. Same range discipline as [`RegType::MapPtr`].
+    MapValuePtr {
+        /// Map fd owning the staged snapshot.
+        fd: i32,
+        /// Byte offset from the staged value start.
+        offset: Range,
+    },
 }
 
 impl RegType {
@@ -444,6 +456,10 @@ impl RegType {
             (Self::MetaPtr { offset: o1 }, Self::MetaPtr { offset: o2 }) => {
                 Self::MetaPtr { offset: o1.join(*o2) }
             }
+            (
+                Self::MapValuePtr { fd: f1, offset: o1 },
+                Self::MapValuePtr { fd: f2, offset: o2 },
+            ) if f1 == f2 => Self::MapValuePtr { fd: *f1, offset: o1.join(*o2) },
             _ => Self::Scalar(Range::Top),
         }
     }
@@ -477,6 +493,7 @@ impl fmt::Display for RegType {
             Self::DataPtr { offset } => write!(f, "dat+{offset}"),
             Self::MutDataPtr { offset } => write!(f, "mdat+{offset}"),
             Self::MetaPtr { offset } => write!(f, "meta+{offset}"),
+            Self::MapValuePtr { fd, offset } => write!(f, "mv({fd})+{offset}"),
         }
     }
 }
@@ -536,6 +553,10 @@ pub struct VerifierState {
     /// staged: writable loads and stores reject). Same discipline as
     /// `data_len`.
     pub writable_data_len: Option<usize>,
+    /// Valid byte length of each fd's staged direct map-value snapshot
+    /// (`0` when absent). Immutable configuration: joins keep it when
+    /// both sides agree and clear it on disagreement.
+    pub map_value_lens: Vec<usize>,
     /// Valid XDP metadata bytes for bound checks (`None` = no packet
     /// context: metadata loads and `adjust_meta` reject). Joins keep it
     /// when both sides agree, like `packet_len`.
@@ -577,6 +598,7 @@ impl VerifierState {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            map_value_lens: Vec::new(),
             meta_len: None,
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
@@ -598,6 +620,7 @@ impl VerifierState {
             packet_len,
             data_len: None,
             writable_data_len: None,
+            map_value_lens: Vec::new(),
             meta_len: packet_len.map(|_| 0),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
@@ -671,6 +694,11 @@ impl VerifierState {
         let data_len = if a.data_len == b.data_len { a.data_len } else { None };
         let writable_data_len =
             if a.writable_data_len == b.writable_data_len { a.writable_data_len } else { None };
+        let map_value_lens = if a.map_value_lens == b.map_value_lens {
+            a.map_value_lens.clone()
+        } else {
+            Vec::new()
+        };
 
         let meta_len = if a.meta_len == b.meta_len { a.meta_len } else { None };
         let rodata_layouts = if a.rodata_layouts == b.rodata_layouts {
@@ -690,6 +718,7 @@ impl VerifierState {
             packet_len,
             data_len,
             writable_data_len,
+            map_value_lens,
             meta_len,
             rodata_layouts,
             writable_data_layouts,
@@ -720,6 +749,10 @@ impl VerifierState {
             (RegType::MetaPtr { offset: o1 }, RegType::MetaPtr { offset: o2 }) => {
                 RegType::MetaPtr { offset: o1.widen(*o2) }
             }
+            (
+                RegType::MapValuePtr { fd: f1, offset: o1 },
+                RegType::MapValuePtr { fd: f2, offset: o2 },
+            ) if f1 == f2 => RegType::MapValuePtr { fd: *f1, offset: o1.widen(*o2) },
             _ => RegType::join(&old.regs[i], &new.regs[i]),
         });
 
@@ -731,6 +764,11 @@ impl VerifierState {
             old.writable_data_len
         } else {
             None
+        };
+        let map_value_lens = if old.map_value_lens == new.map_value_lens {
+            old.map_value_lens.clone()
+        } else {
+            Vec::new()
         };
 
         let meta_len = if old.meta_len == new.meta_len { old.meta_len } else { None };
@@ -751,6 +789,7 @@ impl VerifierState {
             packet_len,
             data_len,
             writable_data_len,
+            map_value_lens,
             meta_len,
             rodata_layouts,
             writable_data_layouts,
@@ -789,6 +828,10 @@ impl VerifierState {
         }
         if self.writable_data_len != other.writable_data_len && self.writable_data_len.is_some() {
             self.writable_data_len = None;
+            changed = true;
+        }
+        if self.map_value_lens != other.map_value_lens && !self.map_value_lens.is_empty() {
+            self.map_value_lens.clear();
             changed = true;
         }
         if self.meta_len != other.meta_len && self.meta_len.is_some() {
@@ -832,6 +875,10 @@ impl VerifierState {
                     RegType::MetaPtr { offset: o1.widen(*o2) }
                 }
                 (
+                    RegType::MapValuePtr { fd: f1, offset: o1 },
+                    RegType::MapValuePtr { fd: f2, offset: o2 },
+                ) if f1 == f2 => RegType::MapValuePtr { fd: *f1, offset: o1.widen(*o2) },
+                (
                     RegType::MapPtr { fd: f1, offset: o1 },
                     RegType::MapPtr { fd: f2, offset: o2 },
                 ) if f1 == f2 => RegType::MapPtr { fd: *f1, offset: o1.widen(*o2) },
@@ -862,6 +909,10 @@ impl VerifierState {
         }
         if self.writable_data_len != other.writable_data_len && self.writable_data_len.is_some() {
             self.writable_data_len = None;
+            changed = true;
+        }
+        if self.map_value_lens != other.map_value_lens && !self.map_value_lens.is_empty() {
+            self.map_value_lens.clear();
             changed = true;
         }
         if self.rodata_layouts != other.rodata_layouts && !self.rodata_layouts.is_empty() {

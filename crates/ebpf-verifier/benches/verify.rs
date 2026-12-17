@@ -52,6 +52,7 @@ fn prepared(
         packet_len,
         data_len: None,
         writable_data_len: None,
+        map_value_fds: Vec::new(),
         rodata_layouts: Vec::new(),
         writable_data_layouts: Vec::new(),
         max_loop_steps: None,

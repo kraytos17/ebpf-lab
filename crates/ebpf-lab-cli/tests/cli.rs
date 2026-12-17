@@ -787,6 +787,24 @@ fn verify_and_run_btf_typed_map() {
 }
 
 #[test]
+fn verify_and_run_kfunc_and_map_value() {
+    let maps = fixture("maps_kfunc.json").to_string_lossy().into_owned();
+    let kfunc = fixture("kfunc_rdonly_cast.o").to_string_lossy().into_owned();
+    let value = fixture("map_value_direct.o").to_string_lossy().into_owned();
+
+    let out = run_ok(&["inspect", &kfunc]);
+    assert!(out.contains("bpf_rdonly_cast"), "out: {out}");
+    for path in [&kfunc, &value] {
+        let out = run_ok(&["verify", "--maps", &maps, "--packet-len", "54", path]);
+        assert!(out.contains("verified:"), "out: {out}");
+    }
+    let out = run_ok(&["run", "--maps", &maps, &kfunc]);
+    assert!(out.contains("exit: 7"), "out: {out}");
+    let out = run_ok(&["run", "--maps", &maps, &value]);
+    assert!(out.contains("exit: 20"), "out: {out}");
+}
+
+#[test]
 fn verify_and_run_btf_typed_data() {
     // `.BTF`-typed globals in `.rodata` and `.data`: the in-member
     // entry verifies, the cross-member word load rejects with the

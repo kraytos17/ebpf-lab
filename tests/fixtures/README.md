@@ -66,6 +66,8 @@ the raw decoder).
 | `writable_data.o` | 6 slots (5insns) | Clang `-O2` counter probe: `counter += 1` via one `R_BPF_64_64` reloc for `.data` (variable symbol) | 42 | Mutable-global roundtrip through writable staging; generated with clang 23.1.5 from `wdata.c` below |
 | `bss_zero.o` | 4 slots (3insns) | Clang `-O2` zero-initialized read: `return seen` via one `R_BPF_64_64` reloc for `.bss` (variable symbol, `NOBITS` zero-filled) | 0 | Zero-filled `.bss` staging; generated with clang 23.1.5 from `bss.c` below |
 | `btf_typed_map.o` | 2 × 9 slots (2 × 8insns) | Clang `-O2 -g` XDP prog with two entries sharing one `my_map` hash map (8 B value: two `__u32` struct members); one `R_BPF_64_64` reloc per entry at slot 2 | 0 (empty-map miss → early exit) | BTF member bounds: the in-member entry (`offsets 0, 4`) verifies, the cross-member twin (`offset 2`) rejects with `MapMemberOutOfBounds` before alignment; size mismatch with `maps_named.json` `value_size` is a fatal config error. Generated with clang 23.1.5 from `btf_typed_map.c` below; fuzz corpus excludes it (`*.bin` only) |
+| `kfunc_rdonly_cast.o` | (8insns) | Clang `-O2 -g` XDP prog: `__ksym` declaration of `bpf_rdonly_cast` yields one `R_BPF_64_32` reloc naming the kfunc; the call casts a stack pointer | 7 | kfunc relocation: linker patches the call to synthetic id 1001 and patches `src_reg` to `BPF_PSEUDO_KFUNC_CALL`; verifier/VM model the cast as pointer identity. Generated with clang 23.1.7 from `kfunc_rdonly_cast.c` below |
+| `map_value_direct.o` | (4insns) | Clang `-O0 -g` XDP prog: one `R_BPF_64_64` map-value reloc, then the `ld_imm64` source nibble hand-patched to `BPF_PSEUDO_MAP_VALUE` and the load offset folded to 4 | 20 | Direct map-value staging: linker patches fd/offset, CLI rewrites the load to the staged read-only snapshot address, verifier bounds it by `value_size`. Generated with clang 23.1.7 from `map_value_direct.c` below; both fixtures use `maps_kfunc.json` (fd 1, `my_map`, 8-byte value `10/20`) |
 | `btf_typed_data.o` | 2 entries (19insns/16insns) | Clang `-O0 -g` XDP prog: two `R_BPF_64_64` relocs per entry naming `.rodata`/`.data`; `accept` reads `big` at offset 4, `reject` loads a word at offset 0 across the 2-byte `lo`/`hi` members | 90, `XDP_UNKNOWN(3276840)` | BTF member bounds for staged data: in-member `.rodata`/`.data` loads verify under `--packet-len 54`, the cross-member word load rejects with `DataMemberOutOfBounds`; no `--maps` needed. Generated with clang 23.1.7 from `btf_typed_data.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `fetch_add.o` | 2 × 7 slots (2 × 6insns) | Clang `-O2` XDP prog with two entries, each double-fetching a zeroed `.bss` counter (`wcounter`/`dcounter`) via `R_BPF_64_64` relocs; W entry exits 5, DW entry exits 7 | 5 and 7 | Fetch-returning atomics: the old value returns into the addend register (second fetch reuses updated memory plus the first result). Generated with clang 23.1.7 from `fetch_add.c` below; fuzz corpus excludes it (`*.bin` only) |
 | `tail_call.o` | 3 entries (5/2/5 insns) | Clang `-O2` XDP prog: `try` tail-calls index 0 (`target`, exits 7), `miss` tail-calls past-the-table index 5 and falls through (exits 1); one `R_BPF_64_64` reloc per calling entry at slot 0 | 7, 7, 1 | Prog-array dispatch: `maps_tail.json` maps key 0 to the target position; a zeroed slot would read as entry 0, so the miss uses a past-the-table value. Generated with clang 23.1.7 from `tail_call.c` below; fuzz corpus excludes it (`*.bin` only) |
@@ -373,6 +375,46 @@ __attribute__((section("xdp/badmap"), used))
 int xdp_bad(void *ctx) {
     (void)ctx;
     return (int)bpf_redirect_map(&other_map, 0, 0);
+}
+```
+
+`kfunc_rdonly_cast.c` → `kfunc_rdonly_cast.o` (`-O2 -g`, clang 23.1.7,
+`-target bpf`; the `__ksym` declaration keeps the kfunc call reloc):
+
+```c
+#define __ksym __attribute__((section(".ksyms")))
+extern void *bpf_rdonly_cast(const void *obj, unsigned int btf_id) __ksym;
+
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    unsigned int local = 7;
+    const unsigned int *c = bpf_rdonly_cast(&local, 0);
+    return (int)*c;
+}
+```
+
+`map_value_direct.c` → `map_value_direct.o` (`-O0 -g`, clang 23.1.7,
+`-target bpf`; after compiling, the `ld_imm64` source nibble is patched
+from map-FD (1) to map-value (2) and the folded load offset from 0x14
+to 0x04 with `llvm-objcopy --update-section`):
+
+```c
+struct my_map_def {
+    unsigned int type;
+    unsigned int key_size;
+    unsigned int value_size;
+    unsigned int max_entries;
+    unsigned int value[2];
+};
+struct my_map_def my_map __attribute__((section(".maps"), used)) = {
+    1, 4, 8, 16, {10, 20}
+};
+
+__attribute__((section("xdp"), used))
+int xdp_prog(void *ctx) {
+    (void)ctx;
+    return (int)my_map.value[1];
 }
 ```
 

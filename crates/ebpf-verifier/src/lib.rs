@@ -286,6 +286,20 @@ pub enum VerifyError {
         data_len: usize,
     },
 
+    /// Direct map-value store. The staged snapshot is read-only so
+    /// helper map state stays the single source of truth.
+    #[error("direct map value store at pc {pc}: fd {fd} offset {offset} size {size} is read-only")]
+    MapValueReadOnlyStore {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// Map fd owning the snapshot.
+        fd: i32,
+        /// Byte offset from the value start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+    },
+
     /// Data load crossing a BTF member boundary. The access fits the
     /// staged section, but no single struct or union member contains
     /// it. Whole-layout accesses always pass; sections without a

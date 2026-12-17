@@ -277,6 +277,10 @@ struct DecodedProgram {
     call_sites: Vec<usize>,
     /// Linked static-function entry indices (`bpf_loop` callbacks).
     func_entries: Vec<usize>,
+    /// Kfunc calls `(decoded_pc, synthetic_id, btf_name)` from the linker.
+    kfunc_calls: Vec<(usize, u32, String)>,
+    /// Direct map-value loads `(decoded_pc, fd, offset)` from the linker.
+    map_value_relocs: Vec<(usize, i32, i32)>,
 }
 
 impl DecodedProgram {
@@ -285,10 +289,27 @@ impl DecodedProgram {
         prog: ebpf_elf::ElfProgram,
         call_sites: Vec<usize>,
         func_entries: Vec<usize>,
+        kfunc_calls: Vec<(usize, u32, String)>,
+        map_value_relocs: Vec<(usize, i32, i32)>,
     ) -> anyhow::Result<Self> {
-        let insns = ebpf_isa::decode_program(&prog.bytes)
+        let mut insns = ebpf_isa::decode_program(&prog.bytes)
             .with_context(|| format!("decoding program `{}`", prog.name))?;
-        Ok(Self { meta: prog, insns, call_sites, func_entries })
+        // The ELF linker patches fd/offset into the pseudo load; the
+        // staged address is a CLI/VM concern, so apply it after decode.
+        for (pc, fd, offset) in &map_value_relocs {
+            let Some(ebpf_isa::Insn::LoadImm64 { imm, .. }) = insns.get_mut(*pc) else {
+                anyhow::bail!("map-value relocation pc {pc} is not a wide load");
+            };
+            let fd = i64::from(*fd);
+            let base = fd
+                .checked_mul(i64::try_from(ebpf_vm::memory::MAP_VALUE_STRIDE).unwrap_or(0))
+                .and_then(|off| ebpf_vm::memory::MAP_VALUE_BASE.checked_add(off))
+                .ok_or_else(|| anyhow::anyhow!("map-value fd {fd} overflows staged address"))?;
+            *imm = base
+                .checked_add(i64::from(*offset))
+                .ok_or_else(|| anyhow::anyhow!("map-value offset {offset} overflows"))?;
+        }
+        Ok(Self { meta: prog, insns, call_sites, func_entries, kfunc_calls, map_value_relocs })
     }
 }
 
@@ -296,8 +317,32 @@ impl DecodedProgram {
 fn load_decoded(path: &Path) -> anyhow::Result<Vec<DecodedProgram>> {
     load_programs(path)?
         .into_iter()
-        .map(|prog| DecodedProgram::decode(prog, Vec::new(), Vec::new()))
+        .map(|prog| DecodedProgram::decode(prog, Vec::new(), Vec::new(), Vec::new(), Vec::new()))
         .collect()
+}
+
+/// Descriptor table for direct map-value snapshots.
+///
+/// The linker patches pseudo map-value addresses from these descriptors;
+/// values larger than one staged slot are a fatal config error, not a
+/// silently truncated snapshot.
+fn map_value_table(descs: &[ebpf_vm::MapDesc]) -> anyhow::Result<Vec<(i32, usize)>> {
+    let mut table = Vec::new();
+    for desc in descs {
+        if desc.value_size > ebpf_vm::memory::MAP_VALUE_STRIDE {
+            anyhow::bail!(
+                "map fd {} value_size {} exceeds direct map-value slot {}",
+                desc.fd,
+                desc.value_size,
+                ebpf_vm::memory::MAP_VALUE_STRIDE
+            );
+        }
+        let fd = i32::try_from(desc.fd).map_err(|_| {
+            anyhow::anyhow!("map fd {} exceeds maximum {}", desc.fd, ebpf_vm::maps::MAX_MAP_FD)
+        })?;
+        table.push((fd, desc.value_size));
+    }
+    Ok(table)
 }
 
 /// Build a `.maps` symbol-name → fd table from `--maps` descriptors.
@@ -413,11 +458,26 @@ fn load_decoded_with_maps(
             })?;
         }
     }
+    let needs_kfunc_btf = programs.iter().any(|prog| {
+        prog.relocations.iter().any(|reloc| reloc.symbol.as_deref() == Some("bpf_rdonly_cast"))
+    });
+    let local_btf = if needs_kfunc_btf {
+        let bytes =
+            fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
+        Some(
+            ebpf_elf::parse_btf(&bytes)
+                .with_context(|| format!("parsing local BTF from `{}`", path.display()))?,
+        )
+    } else {
+        None
+    };
     programs
         .into_iter()
         .map(|mut prog| {
             let mut call_sites = Vec::new();
             let mut func_entries = Vec::new();
+            let mut kfunc_calls = Vec::new();
+            let mut map_value_relocs = Vec::new();
             if prog.relocations.is_empty() {
                 prog.resolve_call_relocs(&mut call_sites, &mut func_entries)
                     .with_context(|| format!("linking program `{}`", prog.name))?;
@@ -432,10 +492,18 @@ fn load_decoded_with_maps(
                         prog.name
                     );
                 }
-                prog.resolve_all_relocs(&table, &data, &mut call_sites, &mut func_entries)
-                    .with_context(|| format!("linking program `{}`", prog.name))?;
+                prog.resolve_all_relocs(
+                    &table,
+                    &data,
+                    &mut call_sites,
+                    &mut func_entries,
+                    &mut kfunc_calls,
+                    &mut map_value_relocs,
+                    local_btf.as_ref(),
+                )
+                .with_context(|| format!("linking program `{}`", prog.name))?;
             }
-            DecodedProgram::decode(prog, call_sites, func_entries)
+            DecodedProgram::decode(prog, call_sites, func_entries, kfunc_calls, map_value_relocs)
         })
         .collect()
 }
@@ -620,12 +688,14 @@ fn cmd_verify(
 
     let mut descs = load_maps(link.maps)?;
     attach_btf_layouts(path, &mut descs)?;
+    let map_values = map_value_table(&descs)?;
     let base_config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
         maps: descs.clone(),
         packet_len,
         data_len: None,
         writable_data_len: None,
+        map_value_fds: map_values,
         rodata_layouts: Vec::new(),
         writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
@@ -694,6 +764,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
     use ebpf_vm::StepResult;
     let mut descs = load_maps(link.maps)?;
     attach_btf_layouts(path, &mut descs)?;
+    map_value_table(&descs)?;
     let programs = load_decoded_with_maps(path, &descs, link.target_btf)?;
     // Tail-call targets: every linked entry, lowered once (empty when no
     // prog-array map is staged, so plain runs pay nothing).
@@ -702,7 +773,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
     let stores = if descs.is_empty() {
         Vec::new()
     } else {
-        ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
+        ebpf_vm::maps::build_stores(descs.clone()).with_context(|| "installing maps")?
     };
     for prog in programs {
         // Stage linked data before execution (empty when the object
@@ -716,12 +787,19 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
                 continue;
             }
         };
+        // Linker invariant: kfunc calls never become subprogram call
+        // sites, and every pseudo map-value pc still carries an address.
+        debug_assert!(prog.kfunc_calls.iter().all(|(pc, _, _)| !call_sites.contains(pc)));
+        debug_assert!(prog.map_value_relocs.iter().all(|(pc, _, _)| {
+            matches!(prog.insns.get(*pc), Some(ebpf_isa::Insn::LoadImm64 { .. }))
+        }));
         let mut vm = if stores.is_empty() {
             ebpf_vm::Vm::new_with_builtins(prog.insns)
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
 
+        vm.install_map_values(&descs);
         vm.install_subprogram_calls(&call_sites);
         vm.install_tail_programs(tail_programs.clone());
         if !staged.is_empty() {
@@ -788,12 +866,14 @@ fn cmd_xdp(
         .with_context(|| format!("reading packet file `{}`", packet_path.display()))?;
     let mut maps = load_maps(link.maps)?;
     attach_btf_layouts(path, &mut maps)?;
+    let map_values = map_value_table(&maps)?;
     let config = ebpf_verifier::VerifyConfig {
         widening_threshold: max_iterations,
         maps,
         packet_len: Some(packet.len()),
         data_len: None,
         writable_data_len: None,
+        map_value_fds: map_values,
         rodata_layouts: Vec::new(),
         writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
@@ -808,7 +888,7 @@ fn cmd_xdp(
     let stores = if descs.is_empty() {
         Vec::new()
     } else {
-        ebpf_vm::maps::build_stores(descs).with_context(|| "installing maps")?
+        ebpf_vm::maps::build_stores(descs.clone()).with_context(|| "installing maps")?
     };
     for prog in programs {
         let staged = stage_data(&prog.meta);
@@ -846,6 +926,7 @@ fn cmd_xdp(
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
 
+        vm.install_map_values(&descs);
         vm.install_subprogram_calls(&call_sites);
         vm.install_tail_programs(tail_programs.clone());
         if !staged.is_empty() {
