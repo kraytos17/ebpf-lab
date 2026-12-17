@@ -770,6 +770,27 @@ fn verify_and_run_writable_data() {
 }
 
 #[test]
+fn verify_and_run_btf_id_global() {
+    let target = fixture("btf_id_global.o").to_string_lossy().into_owned();
+    let out = run_ok(&["inspect", &target]);
+    assert!(out.contains("r_type 1"), "out: {out}");
+    let out = run_ok(&["verify", "--packet-len", "54", "--target-btf", &target, &target]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("crosses a member boundary"), "out: {out}");
+    let out = run_ok(&["run", "--target-btf", &target, &target]);
+    assert!(out.contains("exit: 90"), "out: {out}");
+}
+
+#[test]
+fn btf_id_requires_target_btf() {
+    let target = fixture("btf_id_global.o").to_string_lossy().into_owned();
+    let out = cli().args(["verify", &target]).output().unwrap();
+    assert!(!out.status.success(), "BTF-ID without target BTF should fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--target-btf"), "stderr names the requirement: {err}");
+}
+
+#[test]
 fn verify_and_run_btf_typed_map() {
     // In-member loads verify against the staged BTF layout; the
     // cross-member twin rejects with the member variant (bounds phase,

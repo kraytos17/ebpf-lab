@@ -281,6 +281,8 @@ struct DecodedProgram {
     kfunc_calls: Vec<(usize, u32, String)>,
     /// Direct map-value loads `(decoded_pc, fd, offset)` from the linker.
     map_value_relocs: Vec<(usize, i32, i32)>,
+    /// BTF-ID loads `(decoded_pc, btf_id, size, var_name)` from the linker.
+    btf_id_relocs: Vec<(usize, u32, u32, String)>,
 }
 
 impl DecodedProgram {
@@ -291,6 +293,7 @@ impl DecodedProgram {
         func_entries: Vec<usize>,
         kfunc_calls: Vec<(usize, u32, String)>,
         map_value_relocs: Vec<(usize, i32, i32)>,
+        btf_id_relocs: Vec<(usize, u32, u32, String)>,
     ) -> anyhow::Result<Self> {
         let mut insns = ebpf_isa::decode_program(&prog.bytes)
             .with_context(|| format!("decoding program `{}`", prog.name))?;
@@ -317,7 +320,9 @@ impl DecodedProgram {
 fn load_decoded(path: &Path) -> anyhow::Result<Vec<DecodedProgram>> {
     load_programs(path)?
         .into_iter()
-        .map(|prog| DecodedProgram::decode(prog, Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+        .map(|prog| {
+            DecodedProgram::decode(prog, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        })
         .collect()
 }
 
@@ -458,10 +463,21 @@ fn load_decoded_with_maps(
             })?;
         }
     }
+    let has_btf_id_reloc = programs.iter().any(|prog| {
+        prog.relocations.iter().any(|reloc| {
+            usize::try_from(reloc.offset)
+                .ok()
+                .and_then(|off| prog.bytes.get(off + 1))
+                .is_some_and(|byte| *byte >> 4 == ebpf_elf::BPF_PSEUDO_BTF_ID_SRC_REG)
+        })
+    });
+    if has_btf_id_reloc && target.is_none() {
+        anyhow::bail!("BTF-ID relocations require --target-btf");
+    }
     let needs_kfunc_btf = programs.iter().any(|prog| {
         prog.relocations.iter().any(|reloc| reloc.symbol.as_deref() == Some("bpf_rdonly_cast"))
     });
-    let local_btf = if needs_kfunc_btf {
+    let local_btf = if needs_kfunc_btf || has_btf_id_reloc {
         let bytes =
             fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
         Some(
@@ -478,6 +494,7 @@ fn load_decoded_with_maps(
             let mut func_entries = Vec::new();
             let mut kfunc_calls = Vec::new();
             let mut map_value_relocs = Vec::new();
+            let mut btf_id_relocs = Vec::new();
             if prog.relocations.is_empty() {
                 prog.resolve_call_relocs(&mut call_sites, &mut func_entries)
                     .with_context(|| format!("linking program `{}`", prog.name))?;
@@ -500,10 +517,19 @@ fn load_decoded_with_maps(
                     &mut kfunc_calls,
                     &mut map_value_relocs,
                     local_btf.as_ref(),
+                    target.as_ref(),
+                    &mut btf_id_relocs,
                 )
                 .with_context(|| format!("linking program `{}`", prog.name))?;
             }
-            DecodedProgram::decode(prog, call_sites, func_entries, kfunc_calls, map_value_relocs)
+            DecodedProgram::decode(
+                prog,
+                call_sites,
+                func_entries,
+                kfunc_calls,
+                map_value_relocs,
+                btf_id_relocs,
+            )
         })
         .collect()
 }
@@ -638,14 +664,14 @@ fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
                     while end < functions.len() && functions[end].section_name == *name {
                         end += 1;
                     }
-                    
+
                     println!("BTF.ext func {name}: {}", end - start);
                     for info in &functions[start..end] {
                         println!("  {}: type_id {}", info.insn_offset, info.type_id);
                     }
                     start = end;
                 }
-                
+
                 let mut start = 0;
                 while start < lines.len() {
                     let name = &lines[start].section_name;
@@ -653,7 +679,7 @@ fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
                     while end < lines.len() && lines[end].section_name == *name {
                         end += 1;
                     }
-                    
+
                     println!("BTF.ext line {name}: {}", end - start);
                     for info in &lines[start..end] {
                         println!(
@@ -676,6 +702,72 @@ fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
 /// Extract the file name from a BTF line-info source path.
 fn source_basename(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+/// Stage read-only typed-global snapshots for BTF-ID relocations.
+fn stage_typed_globals(
+    path: &Path,
+    prog: &ebpf_elf::ElfProgram,
+    relocs: &[(usize, u32, u32, String)],
+) -> anyhow::Result<Vec<(u32, Vec<u8>, ebpf_isa::BtfValueLayout)>> {
+    if relocs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes =
+        fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
+    let local = ebpf_elf::parse_btf(&bytes)
+        .with_context(|| format!("parsing local BTF from `{}`", path.display()))?;
+    let rodata = stage_data(prog);
+    let writable = stage_writable_data(prog);
+    let mut out = Vec::new();
+    for (_, id, size, name) in relocs {
+        let local_size = local
+            .var_by_name(name)
+            .and_then(|var| local.var_type_size(var))
+            .ok_or_else(|| anyhow::anyhow!("local BTF has no typed global `{name}`"))?;
+        if local_size != *size {
+            anyhow::bail!("typed global `{name}` size {local_size} disagrees with target {size}");
+        }
+        let mut found = None;
+        for (sections, staged) in
+            [(&prog.data_sections, &rodata), (&prog.writable_data_sections, &writable)]
+        {
+            let mut base: usize = 0;
+            for section in sections {
+                if local.var_name_in_section(&section.name).as_deref() == Some(name.as_str()) {
+                    let offset =
+                        local.var_offset(&section.name, name, section.bytes.len()).ok_or_else(
+                            || anyhow::anyhow!("typed global `{name}` has no section offset"),
+                        )?;
+                    let start = base
+                        .checked_add(offset)
+                        .ok_or_else(|| anyhow::anyhow!("typed global `{name}` offset overflows"))?;
+                    let byte_size = usize::try_from(*size)
+                        .map_err(|_| anyhow::anyhow!("typed global `{name}` size overflows"))?;
+                    let end = start
+                        .checked_add(byte_size)
+                        .ok_or_else(|| anyhow::anyhow!("typed global `{name}` size overflows"))?;
+                    let bytes = staged.get(start..end).ok_or_else(|| {
+                        anyhow::anyhow!("typed global `{name}` is outside staged data")
+                    })?;
+                    let layout = local
+                        .data_section_layout(&section.name, section.bytes.len())
+                        .ok_or_else(|| anyhow::anyhow!("typed global `{name}` has no layout"))?;
+                    found = Some((bytes.to_vec(), layout));
+                    break;
+                }
+                base += section.bytes.len();
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (bytes, layout) = found.ok_or_else(|| {
+            anyhow::anyhow!("typed global `{name}` is not in a staged data section")
+        })?;
+        out.push((*id, bytes, layout));
+    }
+    Ok(out)
 }
 
 /// Print each program's disassembly, with no header.
@@ -743,6 +835,8 @@ fn cmd_verify(
         data_len: None,
         writable_data_len: None,
         map_value_fds: map_values,
+        typed_global_lens: Vec::new(),
+        typed_global_layouts: Vec::new(),
         rodata_layouts: Vec::new(),
         writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
@@ -755,6 +849,7 @@ fn cmd_verify(
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
         let (rodata_layouts, writable_data_layouts) = staged_data_layouts(path, &prog.meta)?;
+        let typed_globals = stage_typed_globals(path, &prog.meta, &prog.btf_id_relocs)?;
         let call_sites = match merge_call_sites(prog, link.call_sites) {
             Ok(sites) => sites,
             Err(e) => {
@@ -765,6 +860,16 @@ fn cmd_verify(
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
+            typed_global_lens: typed_globals
+                .iter()
+                .map(|(id, bytes, _)| (*id, bytes.len()))
+                .collect(),
+            typed_global_layouts: typed_globals
+                .iter()
+                .map(|(id, _, layout)| {
+                    (*id, ebpf_verifier::DataLayout { offset: 0, layout: layout.clone() })
+                })
+                .collect(),
             rodata_layouts,
             writable_data_layouts,
             call_sites,
@@ -827,6 +932,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
         // carries no data sections).
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
+        let typed_globals = stage_typed_globals(path, &prog.meta, &prog.btf_id_relocs)?;
         let call_sites = match merge_call_sites(&prog, link.call_sites) {
             Ok(sites) => sites,
             Err(e) => {
@@ -845,6 +951,9 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+        for (id, bytes, _) in &typed_globals {
+            vm.install_typed_global(*id, bytes);
+        }
 
         vm.install_map_values(&descs);
         vm.install_subprogram_calls(&call_sites);
@@ -921,6 +1030,8 @@ fn cmd_xdp(
         data_len: None,
         writable_data_len: None,
         map_value_fds: map_values,
+        typed_global_lens: Vec::new(),
+        typed_global_layouts: Vec::new(),
         rodata_layouts: Vec::new(),
         writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
@@ -941,6 +1052,7 @@ fn cmd_xdp(
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
         let (rodata_layouts, writable_data_layouts) = staged_data_layouts(path, &prog.meta)?;
+        let typed_globals = stage_typed_globals(path, &prog.meta, &prog.btf_id_relocs)?;
         let call_sites = match merge_call_sites(&prog, link.call_sites) {
             Ok(sites) => sites,
             Err(e) => {
@@ -951,6 +1063,16 @@ fn cmd_xdp(
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
+            typed_global_lens: typed_globals
+                .iter()
+                .map(|(id, bytes, _)| (*id, bytes.len()))
+                .collect(),
+            typed_global_layouts: typed_globals
+                .iter()
+                .map(|(id, _, layout)| {
+                    (*id, ebpf_verifier::DataLayout { offset: 0, layout: layout.clone() })
+                })
+                .collect(),
             rodata_layouts,
             writable_data_layouts,
             call_sites: call_sites.clone(),
@@ -972,6 +1094,9 @@ fn cmd_xdp(
         } else {
             ebpf_vm::Vm::new_with_stores(prog.insns, stores.clone())
         };
+        for (id, bytes, _) in &typed_globals {
+            vm.install_typed_global(*id, bytes);
+        }
 
         vm.install_map_values(&descs);
         vm.install_subprogram_calls(&call_sites);

@@ -110,6 +110,15 @@ pub const MAP_VALUE_BASE: i64 = 0x7_0000;
 /// Slot width for one staged direct map value.
 pub const MAP_VALUE_STRIDE: usize = 256;
 
+/// Virtual base of read-only typed kernel-global snapshots.
+pub const TYPED_GLOBAL_BASE: i64 = 0x8_0000;
+
+/// Slot width for one staged typed global.
+pub const TYPED_GLOBAL_STRIDE: usize = 256;
+
+/// Largest staged typed-global BTF id; kept in sync with `ebpf_elf`.
+pub const MAX_TYPED_GLOBAL_ID: usize = 1024;
+
 /// Require natural alignment for multi-byte accesses.
 #[inline]
 fn check_alignment(addr: i64, size: MemSize) -> Result<(), MemError> {
@@ -196,6 +205,8 @@ pub enum MemRegion {
     Data,
     /// `[MAP_VALUE_BASE, …)` (per-fd value-length checked, read-only).
     MapValue,
+    /// `[TYPED_GLOBAL_BASE, …)` (per-BTF-id length checked, read-only).
+    TypedGlobal,
     /// Outside every known region.
     Unknown,
 }
@@ -463,6 +474,10 @@ pub struct MemoryView {
     map_value_bytes: Vec<u8>,
     /// Valid byte length of each fd's staged value.
     map_value_lens: Vec<usize>,
+    /// Typed kernel-global snapshots, one 256-byte slot per BTF id.
+    typed_global_bytes: Vec<u8>,
+    /// Valid byte length of each staged typed global.
+    typed_global_lens: Vec<usize>,
     rodata: Option<Vec<u8>>,
     data: Option<Vec<u8>>,
     align_checks: bool,
@@ -486,6 +501,8 @@ impl Default for MemoryView {
                 (usize::try_from(MAX_MAP_FD).unwrap_or(0) + 1) * MAP_VALUE_STRIDE
             ],
             map_value_lens: vec![0; usize::try_from(MAX_MAP_FD).unwrap_or(0) + 1],
+            typed_global_bytes: vec![0u8; (MAX_TYPED_GLOBAL_ID + 1) * TYPED_GLOBAL_STRIDE],
+            typed_global_lens: vec![0; MAX_TYPED_GLOBAL_ID + 1],
             rodata: None,
             data: None,
             align_checks: true,
@@ -535,6 +552,8 @@ impl MemoryView {
     pub const fn classify(addr: i64) -> MemRegion {
         if addr >= STACK_REGION_LOW && addr <= STACK_BASE {
             MemRegion::Stack
+        } else if addr >= TYPED_GLOBAL_BASE {
+            MemRegion::TypedGlobal
         } else if addr >= MAP_VALUE_BASE {
             MemRegion::MapValue
         } else if addr >= DATA_BASE {
@@ -779,6 +798,35 @@ impl MemoryView {
         (fd <= usize::try_from(MAX_MAP_FD).ok()?).then_some((fd, byte))
     }
 
+    /// Stage one typed kernel-global snapshot at its BTF id slot.
+    pub(crate) fn stage_typed_global(&mut self, btf_id: u32, bytes: &[u8]) {
+        let Ok(id) = usize::try_from(btf_id) else { return };
+        let Some(slot) = id.checked_mul(TYPED_GLOBAL_STRIDE) else { return };
+        let Some(len) = self.typed_global_lens.get_mut(id) else { return };
+        let Some(dst) = self.typed_global_bytes.get_mut(slot..slot + TYPED_GLOBAL_STRIDE) else {
+            return;
+        };
+        dst.fill(0);
+        if let Some(src) = dst.get_mut(..bytes.len().min(TYPED_GLOBAL_STRIDE)) {
+            src.copy_from_slice(&bytes[..src.len()]);
+        }
+        *len = bytes.len().min(TYPED_GLOBAL_STRIDE);
+    }
+
+    /// Valid value length of a typed global's staged snapshot.
+    #[must_use]
+    pub fn typed_global_len(&self, id: u32) -> usize {
+        usize::try_from(id).ok().and_then(|id| self.typed_global_lens.get(id).copied()).unwrap_or(0)
+    }
+
+    /// Split a typed-global address into `(btf_id, byte offset)`.
+    fn typed_global_at(addr: i64) -> Option<(usize, usize)> {
+        let off = usize::try_from(addr.checked_sub(TYPED_GLOBAL_BASE)?).ok()?;
+        let id = off / TYPED_GLOBAL_STRIDE;
+        let byte = off % TYPED_GLOBAL_STRIDE;
+        (id <= MAX_TYPED_GLOBAL_ID).then_some((id, byte))
+    }
+
     /// Length of the staged writable data (0 when nothing is staged).
     #[must_use]
     pub fn data_len(&self) -> usize {
@@ -825,6 +873,7 @@ impl MemoryView {
             }
             MemRegion::MapScratch => self.scratch_load(addr, size),
             MemRegion::MapValue => self.map_value_load(addr, size),
+            MemRegion::TypedGlobal => self.typed_global_load(addr, size),
             MemRegion::Meta => self.meta_load(addr, size),
             MemRegion::XdpMd => self.xdp_md_load(addr, size),
             MemRegion::Rodata => self.rodata_load(addr, size),
@@ -940,6 +989,16 @@ impl MemoryView {
                 }
                 let off = fd.checked_mul(MAP_VALUE_STRIDE)?.checked_add(byte)?;
                 self.map_value_bytes.get(off..off + len).map(<[u8]>::to_vec)
+            }
+            MemRegion::TypedGlobal => {
+                let (id, byte) = Self::typed_global_at(addr)?;
+                let valid = self.typed_global_len(u32::try_from(id).unwrap_or(u32::MAX));
+                let end = byte.checked_add(len)?;
+                if end > valid {
+                    return None;
+                }
+                let off = id.checked_mul(TYPED_GLOBAL_STRIDE)?.checked_add(byte)?;
+                self.typed_global_bytes.get(off..off + len).map(<[u8]>::to_vec)
             }
             MemRegion::Unknown => None,
         }
@@ -1071,7 +1130,9 @@ impl MemoryView {
             }
             MemRegion::MapScratch => self.scratch_store(addr, size, value),
             MemRegion::Meta => self.meta_store(addr, size, value),
-            MemRegion::MapValue => Err(MemError::ReadOnlyRegion { addr, size: size.bytes() }),
+            MemRegion::MapValue | MemRegion::TypedGlobal => {
+                Err(MemError::ReadOnlyRegion { addr, size: size.bytes() })
+            }
             MemRegion::Data => self.data_store(addr, size, value),
             MemRegion::Packet | MemRegion::XdpMd | MemRegion::Rodata | MemRegion::Unknown => {
                 Err(MemError::OutOfBounds { addr, size: size.bytes() })
@@ -1123,6 +1184,32 @@ impl MemoryView {
         }
         let mut v: i64 = 0;
         for (i, b) in self.map_value_bytes[off..off + width].iter().enumerate() {
+            v |= i64::from(*b) << (8 * i);
+        }
+        Ok(v)
+    }
+
+    /// Typed global load: per-id length before alignment, like the map-value
+    /// snapshot path. The staged bytes are fully initialized.
+    fn typed_global_load(&self, addr: i64, size: MemSize) -> Result<i64, MemError> {
+        let width = usize::from(size.bytes());
+        let (id, byte) = Self::typed_global_at(addr)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        let len = self.typed_global_len(u32::try_from(id).unwrap_or(u32::MAX));
+        let base = id
+            .checked_mul(TYPED_GLOBAL_STRIDE)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        let off = base
+            .checked_add(byte)
+            .ok_or_else(|| MemError::OutOfBounds { addr, size: size.bytes() })?;
+        if byte.checked_add(width).is_none_or(|end| end > len) {
+            return Err(MemError::OutOfBounds { addr, size: size.bytes() });
+        }
+        if self.align_checks {
+            check_alignment(addr, size)?;
+        }
+        let mut v: i64 = 0;
+        for (i, b) in self.typed_global_bytes[off..off + width].iter().enumerate() {
             v |= i64::from(*b) << (8 * i);
         }
         Ok(v)

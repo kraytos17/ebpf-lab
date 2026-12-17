@@ -300,6 +300,55 @@ pub enum VerifyError {
         size: u8,
     },
 
+    /// Typed kernel-global access with no staged snapshot.
+    #[error("typed global access with no staged context at pc {pc}")]
+    NoTypedGlobalContext {
+        /// PC of the offending instruction.
+        pc: usize,
+    },
+    /// Typed kernel-global access outside its staged byte length.
+    #[error(
+        "typed global out of bounds at pc {pc}: offset {offset} size {size} exceeds length {data_len}"
+    )]
+    TypedGlobalOutOfBounds {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// Byte offset from the staged value start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+        /// Staged value length.
+        data_len: usize,
+    },
+    /// Typed kernel-global load crossing a BTF member boundary.
+    #[error(
+        "typed global member out of bounds at pc {pc}: offset {offset} size {size} crosses a member boundary (value length {data_len})"
+    )]
+    TypedGlobalMemberOutOfBounds {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// Byte offset from the staged value start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+        /// Staged value length.
+        data_len: usize,
+    },
+    /// Store through a read-only typed kernel-global snapshot.
+    #[error(
+        "typed global store at pc {pc}: btf id {btf_id} offset {offset} size {size} is read-only"
+    )]
+    TypedGlobalReadOnlyStore {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// Target BTF id.
+        btf_id: u32,
+        /// Byte offset from the staged value start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+    },
+
     /// Data load crossing a BTF member boundary. The access fits the
     /// staged section, but no single struct or union member contains
     /// it. Whole-layout accesses always pass; sections without a

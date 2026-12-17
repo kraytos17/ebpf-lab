@@ -7,6 +7,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `ebpf-elf`: BTF `VAR` lookup APIs (`var_by_name`, `var_type_size`,
+  `var_offset`, `var_name_in_section`) and `R_BPF_64_64` classification
+  of `BPF_PSEUDO_BTF_ID` loads, resolved against a target BTF's types.
+- `ebpf-vm`: a typed-global region at `TYPED_GLOBAL_BASE + btf_id *
+  TYPED_GLOBAL_STRIDE`, staged through `Vm::install_typed_global`, with
+  read-only bounds and alignment checks.
+- `ebpf-verifier`: `RegType::TypedGlobalPtr` and typed-global config
+  lengths/layouts, checking staged snapshots against read-only and
+  writable BTF member layouts.
+- CLI: stage local BTF globals from `.rodata`/`.data`/`.bss` and require
+  `--target-btf` for BTF-ID relocations; fixture `btf_id_global.o`
+  pins disasm, verify, run, and the missing-target error.
+
+### Changed
+
+- `ebpf-elf`: `resolve_all_relocs` now takes a target BTF and returns
+  BTF-ID call sites alongside map, data, kfunc, and subprogram relocs.
+
+### Fixed
+
+- `ebpf-verifier`: clip typed-global pointer offsets at zero before
+  bounds checks so low-range pointers cannot wrap into negative offsets.
+
 - `ebpf-verifier`/`ebpf-vm`: `bpf_redirect_map` (func 51) with the new
   `InvalidRedirectMap` rejection (non-devmap fd, non-scalar index/flags;
   fuzzy fd still falls through exact 4 — the runtime has no miss path)

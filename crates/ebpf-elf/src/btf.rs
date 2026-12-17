@@ -247,10 +247,7 @@ impl Btf {
         section_name: &str,
         section_size: usize,
     ) -> Option<ebpf_isa::BtfValueLayout> {
-        let base = section_name[1..].find('.').map_or(section_name, |i| &section_name[..=i]);
-        let datasec = self.types.iter().find(|ty| {
-            ty.kind == BtfKind::DataSec && (ty.name == section_name || ty.name == base)
-        })?;
+        let datasec = self.datasec_by_name(section_name)?;
 
         let mut start = 0;
         for _ in 0..usize::from(datasec.vlen) {
@@ -274,6 +271,74 @@ impl Btf {
 
             let layout = self.value_layout(var.size_or_type)?;
             return (layout.size == size && layout.size <= section_size).then_some(layout);
+        }
+        None
+    }
+
+    /// Find a data section by exact ELF name or its base name.
+    fn datasec_by_name(&self, section_name: &str) -> Option<&BtfType> {
+        let base = section_name[1..].find('.').map_or(section_name, |i| &section_name[..=i]);
+        self.types
+            .iter()
+            .find(|ty| ty.kind == BtfKind::DataSec && (ty.name == section_name || ty.name == base))
+    }
+
+    /// Find a `VAR` record by name in the local BTF type table.
+    #[must_use]
+    pub fn var_by_name(&self, name: &str) -> Option<&BtfType> {
+        self.types.iter().find(|ty| ty.kind == BtfKind::Var && ty.name == name)
+    }
+
+    /// Byte size of a `VAR`'s resolved value type.
+    #[must_use]
+    pub fn var_type_size(&self, var: &BtfType) -> Option<u32> {
+        if var.kind != BtfKind::Var {
+            return None;
+        }
+        self.type_size(self.resolve_type(var.size_or_type).ok()?)
+    }
+
+    /// Name of the first `VAR` declared in a data section.
+    #[must_use]
+    pub fn var_name_in_section(&self, section_name: &str) -> Option<String> {
+        let datasec = self.datasec_by_name(section_name)?;
+        let mut start = 0;
+        for _ in 0..usize::from(datasec.vlen) {
+            let type_id = read_u32(self.byte_order, &datasec.payload, start).ok()?;
+            start += 12;
+            let var = self.type_by_id(type_id)?;
+            if var.kind == BtfKind::Var && !var.name.is_empty() {
+                return Some(var.name.clone());
+            }
+        }
+        None
+    }
+
+    /// Offset of a named `VAR` inside a data section.
+    ///
+    /// Returns `None` when the section has no such variable or its
+    /// declared bytes do not fit `section_size`.
+    #[must_use]
+    pub fn var_offset(
+        &self,
+        section_name: &str,
+        var_name: &str,
+        section_size: usize,
+    ) -> Option<usize> {
+        let datasec = self.datasec_by_name(section_name)?;
+        let mut start = 0;
+        for _ in 0..usize::from(datasec.vlen) {
+            let type_id = read_u32(self.byte_order, &datasec.payload, start).ok()?;
+            let offset = read_u32(self.byte_order, &datasec.payload, start + 4).ok()?;
+            let size = read_u32(self.byte_order, &datasec.payload, start + 8).ok()?;
+            start += 12;
+            let var = self.type_by_id(type_id)?;
+            if var.kind != BtfKind::Var || var.name != var_name {
+                continue;
+            }
+            let offset = usize::try_from(offset).ok()?;
+            let size = usize::try_from(size).ok()?;
+            return offset.checked_add(size).filter(|&end| end <= section_size).map(|_| offset);
         }
         None
     }

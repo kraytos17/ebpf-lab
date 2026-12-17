@@ -71,6 +71,10 @@ pub struct VerifyConfig {
     /// Valid lengths of staged direct map-value snapshots, indexed by fd.
     /// Empty means no direct map values are staged.
     pub map_value_fds: Vec<(i32, usize)>,
+    /// Valid lengths of staged typed kernel globals, as `(btf_id, len)`.
+    pub typed_global_lens: Vec<(u32, usize)>,
+    /// BTF layouts of typed kernel globals, keyed by BTF id.
+    pub typed_global_layouts: Vec<(u32, DataLayout)>,
     /// BTF layouts of typed globals in the staged writable image.
     /// Same discipline as [`Self::rodata_layouts`].
     pub writable_data_layouts: Vec<DataLayout>,
@@ -97,6 +101,8 @@ impl Default for VerifyConfig {
             data_len: None,
             writable_data_len: None,
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -131,6 +137,8 @@ impl VerifyConfig {
             data_len: None,
             writable_data_len: None,
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -149,6 +157,8 @@ impl VerifyConfig {
             data_len: None,
             writable_data_len: None,
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -167,6 +177,8 @@ impl VerifyConfig {
             data_len: Some(data_len),
             writable_data_len: None,
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -186,6 +198,8 @@ impl VerifyConfig {
             data_len: None,
             writable_data_len: Some(writable_data_len),
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: None,
@@ -204,6 +218,8 @@ impl VerifyConfig {
             data_len: None,
             writable_data_len: None,
             map_value_fds: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
             max_loop_steps: Some(max_loop_steps),
@@ -787,7 +803,8 @@ fn map_fd_in(state: &VerifierState, reg: Reg, pc: usize) -> Result<Option<i64>, 
         | RegType::DataPtr { .. }
         | RegType::MutDataPtr { .. }
         | RegType::MetaPtr { .. }
-        | RegType::MapValuePtr { .. } => Err(VerifyError::TypeMismatch {
+        | RegType::MapValuePtr { .. }
+        | RegType::TypedGlobalPtr { .. } => Err(VerifyError::TypeMismatch {
             pc,
             register: reg.0,
             expected: "scalar file descriptor",
@@ -820,7 +837,8 @@ const fn map_value_fd(
         | RegType::DataPtr { .. }
         | RegType::MutDataPtr { .. }
         | RegType::MetaPtr { .. }
-        | RegType::MapValuePtr { .. } => Ok(None),
+        | RegType::MapValuePtr { .. }
+        | RegType::TypedGlobalPtr { .. } => Ok(None),
     }
 }
 
@@ -977,6 +995,30 @@ fn check_map_ptr(state: &VerifierState, r: Reg, size: usize, pc: usize) -> Resul
             Ok(())
         }
         RegType::MetaPtr { offset } => check_meta_key(state, offset, size, width, pc),
+        RegType::TypedGlobalPtr { btf_id, offset } => {
+            let value_len = state
+                .typed_global_lens
+                .iter()
+                .find(|(id, _)| *id == btf_id)
+                .map_or(0, |(_, len)| *len);
+            let Range::Interval { lo, hi } = offset else {
+                return Err(VerifyError::TypedGlobalOutOfBounds {
+                    pc,
+                    offset: i32::MAX,
+                    size: width,
+                    data_len: value_len,
+                });
+            };
+            span_in(lo, hi, size, value_len).map_err(|off| {
+                VerifyError::TypedGlobalOutOfBounds {
+                    pc,
+                    offset: off,
+                    size: width,
+                    data_len: value_len,
+                }
+            })?;
+            Ok(())
+        }
         RegType::MapValuePtr { fd, offset } => {
             let value_size = state
                 .map_value_lens
@@ -1571,6 +1613,8 @@ fn verify_from(
             *dst = *len;
         }
     }
+    entry_state.typed_global_lens.clone_from(&config.typed_global_lens);
+    entry_state.typed_global_layouts.clone_from(&config.typed_global_layouts);
     entry_state.rodata_layouts.clone_from(&config.rodata_layouts);
     entry_state.writable_data_layouts.clone_from(&config.writable_data_layouts);
     states[entry] = Some(entry_state);
@@ -1818,6 +1862,8 @@ fn verify_subprogram_call(
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
     entry.map_value_lens.clone_from(&caller.map_value_lens);
+    entry.typed_global_lens.clone_from(&caller.typed_global_lens);
+    entry.typed_global_layouts.clone_from(&caller.typed_global_layouts);
     entry.rodata_layouts.clone_from(&caller.rodata_layouts);
     entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     for (reg, ty) in caller.regs.iter().enumerate().take(6).skip(1) {
@@ -1960,6 +2006,8 @@ fn verify_loop_call(
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
     entry.map_value_lens.clone_from(&caller.map_value_lens);
+    entry.typed_global_lens.clone_from(&caller.typed_global_lens);
+    entry.typed_global_layouts.clone_from(&caller.typed_global_layouts);
     entry.rodata_layouts.clone_from(&caller.rodata_layouts);
     entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     entry.regs[1] = RegType::Scalar(Range::Interval { lo: 0, hi });
@@ -2458,6 +2506,20 @@ fn classify_linked_imm(state: &VerifierState, imm: i64) -> RegType {
                 })
             })
         })
+        .or_else(|| {
+            state.typed_global_lens.iter().find_map(|(id, len)| {
+                let (id, len) = (*id, *len);
+                let slot =
+                    usize::try_from(id).ok()?.checked_mul(ebpf_vm::memory::TYPED_GLOBAL_STRIDE)?;
+                let base = ebpf_vm::memory::TYPED_GLOBAL_BASE + i64::try_from(slot).ok()?;
+                let end = base.checked_add(i64::try_from(len).ok()?)?;
+                (imm >= base && imm < end).then(|| RegType::TypedGlobalPtr {
+                    btf_id: id,
+                    // Region-relative so `DataLayout` offsets agree.
+                    offset: Range::exact(imm - ebpf_vm::memory::TYPED_GLOBAL_BASE),
+                })
+            })
+        })
         .unwrap_or_else(|| RegType::Scalar(Range::exact(imm)))
 }
 
@@ -2632,7 +2694,12 @@ fn check_and_transfer(
             }
         }
         Insn::Load { size, dst, base, offset } => {
-            if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
+            if let RegType::TypedGlobalPtr { btf_id, offset: base_off } = state.regs[base.index()] {
+                check_typed_global_bounds(state, btf_id, base_off, *offset, *size, pc)?;
+                if !dst.is_frame_ptr() {
+                    state.regs[dst.index()] = RegType::Scalar(Range::Top);
+                }
+            } else if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
                 check_map_value_direct_bounds(state, fd, base_off, *offset, *size, pc)?;
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
@@ -2706,7 +2773,18 @@ fn check_and_transfer(
                 Operand::Reg(r) => ensure_init(state, *r, pc)?,
                 Operand::Imm(_) => {}
             }
-            if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
+            if let RegType::TypedGlobalPtr { btf_id, offset: base_off } = state.regs[base.index()] {
+                let start = match base_off {
+                    Range::Interval { lo, .. } => lo.saturating_add(i64::from(*offset)),
+                    Range::Bottom | Range::Top => i64::MAX,
+                };
+                return Err(VerifyError::TypedGlobalReadOnlyStore {
+                    pc,
+                    btf_id,
+                    offset: i32::try_from(start).unwrap_or(i32::MAX),
+                    size: size.bytes(),
+                });
+            } else if let RegType::MapValuePtr { fd, offset: base_off } = state.regs[base.index()] {
                 let start = match base_off {
                     Range::Interval { lo, .. } => lo.saturating_add(i64::from(*offset)),
                     Range::Bottom | Range::Top => i64::MAX,
@@ -2962,6 +3040,56 @@ fn check_map_value_bounds(
         return Err(VerifyError::MisalignedAccess { pc, offset: report(), size: size.bytes() });
     }
     Ok(())
+}
+
+/// Check a typed kernel-global access with the shared data bounds rule,
+/// translating its errors to the typed-global variants.
+fn check_typed_global_bounds(
+    state: &VerifierState,
+    btf_id: u32,
+    base_off: Range,
+    offset: i16,
+    size: MemSize,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    let data_len =
+        state.typed_global_lens.iter().find(|(id, _)| *id == btf_id).map_or(0, |(_, len)| *len);
+    if data_len == 0 {
+        return Err(VerifyError::NoTypedGlobalContext { pc });
+    }
+    let Some((_, layout)) = state.typed_global_layouts.iter().find(|(id, _)| *id == btf_id) else {
+        return Err(VerifyError::NoTypedGlobalContext { pc });
+    };
+    let slot = usize::try_from(btf_id)
+        .ok()
+        .and_then(|id| id.checked_mul(ebpf_vm::memory::TYPED_GLOBAL_STRIDE))
+        .and_then(|slot| i64::try_from(slot).ok())
+        .ok_or(VerifyError::NoTypedGlobalContext { pc })?;
+    let relative = match base_off {
+        Range::Interval { lo, hi } => {
+            Range::Interval { lo: lo.saturating_sub(slot), hi: hi.saturating_sub(slot) }
+        }
+        other => other,
+    };
+    let result = check_data_bounds(
+        state,
+        relative,
+        offset,
+        size,
+        pc,
+        Some(data_len),
+        std::slice::from_ref(layout),
+    );
+    result.map_err(|error| match error {
+        VerifyError::NoDataContext { pc } => VerifyError::NoTypedGlobalContext { pc },
+        VerifyError::DataOutOfBounds { pc, offset, size, .. } => {
+            VerifyError::TypedGlobalOutOfBounds { pc, offset, size, data_len }
+        }
+        VerifyError::DataMemberOutOfBounds { pc, offset, size, .. } => {
+            VerifyError::TypedGlobalMemberOutOfBounds { pc, offset, size, data_len }
+        }
+        other => other,
+    })
 }
 
 /// Check a direct map-value load against the staged snapshot length.
@@ -3494,6 +3622,12 @@ const fn ensure_stack_ptr(state: &VerifierState, r: Reg, pc: usize) -> Result<()
             expected: "stack pointer",
             found: "map value pointer",
         }),
+        RegType::TypedGlobalPtr { .. } => Err(VerifyError::TypeMismatch {
+            pc,
+            register: r.0,
+            expected: "stack pointer",
+            found: "typed global pointer",
+        }),
     }
 }
 
@@ -3544,7 +3678,8 @@ impl RegType {
             | Self::DataPtr { .. }
             | Self::MutDataPtr { .. }
             | Self::MetaPtr { .. }
-            | Self::MapValuePtr { .. } => Range::Top,
+            | Self::MapValuePtr { .. }
+            | Self::TypedGlobalPtr { .. } => Range::Top,
             Self::NotInit => Range::Bottom,
         }
     }
@@ -3956,6 +4091,50 @@ mod tests {
             super::check_and_transfer(0, &load, &mut state, helpers).unwrap_err(),
             VerifyError::NoDataContext { pc: 0 }
         );
+    }
+
+    #[test]
+    fn typed_global_bounds() {
+        use crate::state::DataLayout;
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Operand, Reg};
+
+        let slot = 10 * i64::try_from(ebpf_vm::memory::TYPED_GLOBAL_STRIDE).unwrap();
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut state = VerifierState::initial();
+        state.typed_global_lens = vec![(10, 8)];
+        state.typed_global_layouts = vec![(
+            10,
+            DataLayout {
+                offset: 0,
+                layout: BtfValueLayout {
+                    size: 8,
+                    members: vec![
+                        BtfMemberLayout { offset: 0, size: 2 },
+                        BtfMemberLayout { offset: 2, size: 2 },
+                        BtfMemberLayout { offset: 4, size: 4 },
+                    ],
+                },
+            },
+        )];
+        state.regs[1] = RegType::TypedGlobalPtr { btf_id: 10, offset: Range::exact(slot) };
+        let load = |offset| Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset };
+        super::check_and_transfer(0, &load(4), &mut state, helpers).unwrap();
+        let whole = Insn::Load { size: MemSize::Dw, dst: Reg(2), base: Reg(1), offset: 0 };
+        super::check_and_transfer(0, &whole, &mut state, helpers).unwrap();
+        assert!(matches!(
+            super::check_and_transfer(0, &load(0), &mut state, helpers).unwrap_err(),
+            VerifyError::TypedGlobalMemberOutOfBounds { .. }
+        ));
+        assert!(matches!(
+            super::check_and_transfer(0, &load(8), &mut state, helpers).unwrap_err(),
+            VerifyError::TypedGlobalOutOfBounds { .. }
+        ));
+        let store = Insn::Store { size: MemSize::W, base: Reg(1), offset: 0, src: Operand::Imm(0) };
+        assert!(matches!(
+            super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
+            VerifyError::TypedGlobalReadOnlyStore { .. }
+        ));
     }
 
     /// The kfunc signature is pointer identity; direct map values are

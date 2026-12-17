@@ -409,6 +409,17 @@ pub enum RegType {
         /// Byte offset from the staged value start.
         offset: Range,
     },
+    /// Pointer into a read-only typed kernel-global snapshot.
+    ///
+    /// Absolute address is `TYPED_GLOBAL_BASE + btf_id *
+    /// TYPED_GLOBAL_STRIDE + offset`; loads are bounded by the staged
+    /// value size and BTF member geometry.
+    TypedGlobalPtr {
+        /// Target BTF id of the staged variable.
+        btf_id: u32,
+        /// Byte offset from the staged value start.
+        offset: Range,
+    },
 }
 
 impl RegType {
@@ -460,6 +471,10 @@ impl RegType {
                 Self::MapValuePtr { fd: f1, offset: o1 },
                 Self::MapValuePtr { fd: f2, offset: o2 },
             ) if f1 == f2 => Self::MapValuePtr { fd: *f1, offset: o1.join(*o2) },
+            (
+                Self::TypedGlobalPtr { btf_id: i1, offset: o1 },
+                Self::TypedGlobalPtr { btf_id: i2, offset: o2 },
+            ) if i1 == i2 => Self::TypedGlobalPtr { btf_id: *i1, offset: o1.join(*o2) },
             _ => Self::Scalar(Range::Top),
         }
     }
@@ -494,6 +509,7 @@ impl fmt::Display for RegType {
             Self::MutDataPtr { offset } => write!(f, "mdat+{offset}"),
             Self::MetaPtr { offset } => write!(f, "meta+{offset}"),
             Self::MapValuePtr { fd, offset } => write!(f, "mv({fd})+{offset}"),
+            Self::TypedGlobalPtr { btf_id, offset } => write!(f, "tg({btf_id})+{offset}"),
         }
     }
 }
@@ -557,6 +573,10 @@ pub struct VerifierState {
     /// (`0` when absent). Immutable configuration: joins keep it when
     /// both sides agree and clear it on disagreement.
     pub map_value_lens: Vec<usize>,
+    /// Valid lengths of read-only typed kernel-global snapshots.
+    pub typed_global_lens: Vec<(u32, usize)>,
+    /// BTF layouts of typed kernel globals, keyed by BTF id.
+    pub typed_global_layouts: Vec<(u32, DataLayout)>,
     /// Valid XDP metadata bytes for bound checks (`None` = no packet
     /// context: metadata loads and `adjust_meta` reject). Joins keep it
     /// when both sides agree, like `packet_len`.
@@ -599,6 +619,8 @@ impl VerifierState {
             data_len: None,
             writable_data_len: None,
             map_value_lens: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             meta_len: None,
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
@@ -621,6 +643,8 @@ impl VerifierState {
             data_len: None,
             writable_data_len: None,
             map_value_lens: Vec::new(),
+            typed_global_lens: Vec::new(),
+            typed_global_layouts: Vec::new(),
             meta_len: packet_len.map(|_| 0),
             rodata_layouts: Vec::new(),
             writable_data_layouts: Vec::new(),
@@ -699,6 +723,16 @@ impl VerifierState {
         } else {
             Vec::new()
         };
+        let typed_global_lens = if a.typed_global_lens == b.typed_global_lens {
+            a.typed_global_lens.clone()
+        } else {
+            Vec::new()
+        };
+        let typed_global_layouts = if a.typed_global_layouts == b.typed_global_layouts {
+            a.typed_global_layouts.clone()
+        } else {
+            Vec::new()
+        };
 
         let meta_len = if a.meta_len == b.meta_len { a.meta_len } else { None };
         let rodata_layouts = if a.rodata_layouts == b.rodata_layouts {
@@ -719,6 +753,8 @@ impl VerifierState {
             data_len,
             writable_data_len,
             map_value_lens,
+            typed_global_lens,
+            typed_global_layouts,
             meta_len,
             rodata_layouts,
             writable_data_layouts,
@@ -753,6 +789,10 @@ impl VerifierState {
                 RegType::MapValuePtr { fd: f1, offset: o1 },
                 RegType::MapValuePtr { fd: f2, offset: o2 },
             ) if f1 == f2 => RegType::MapValuePtr { fd: *f1, offset: o1.widen(*o2) },
+            (
+                RegType::TypedGlobalPtr { btf_id: i1, offset: o1 },
+                RegType::TypedGlobalPtr { btf_id: i2, offset: o2 },
+            ) if i1 == i2 => RegType::TypedGlobalPtr { btf_id: *i1, offset: o1.widen(*o2) },
             _ => RegType::join(&old.regs[i], &new.regs[i]),
         });
 
@@ -767,6 +807,16 @@ impl VerifierState {
         };
         let map_value_lens = if old.map_value_lens == new.map_value_lens {
             old.map_value_lens.clone()
+        } else {
+            Vec::new()
+        };
+        let typed_global_lens = if old.typed_global_lens == new.typed_global_lens {
+            old.typed_global_lens.clone()
+        } else {
+            Vec::new()
+        };
+        let typed_global_layouts = if old.typed_global_layouts == new.typed_global_layouts {
+            old.typed_global_layouts.clone()
         } else {
             Vec::new()
         };
@@ -790,6 +840,8 @@ impl VerifierState {
             data_len,
             writable_data_len,
             map_value_lens,
+            typed_global_lens,
+            typed_global_layouts,
             meta_len,
             rodata_layouts,
             writable_data_layouts,
@@ -832,6 +884,16 @@ impl VerifierState {
         }
         if self.map_value_lens != other.map_value_lens && !self.map_value_lens.is_empty() {
             self.map_value_lens.clear();
+            changed = true;
+        }
+        if self.typed_global_lens != other.typed_global_lens && !self.typed_global_lens.is_empty() {
+            self.typed_global_lens.clear();
+            changed = true;
+        }
+        if self.typed_global_layouts != other.typed_global_layouts
+            && !self.typed_global_layouts.is_empty()
+        {
+            self.typed_global_layouts.clear();
             changed = true;
         }
         if self.meta_len != other.meta_len && self.meta_len.is_some() {
@@ -879,6 +941,10 @@ impl VerifierState {
                     RegType::MapValuePtr { fd: f2, offset: o2 },
                 ) if f1 == f2 => RegType::MapValuePtr { fd: *f1, offset: o1.widen(*o2) },
                 (
+                    RegType::TypedGlobalPtr { btf_id: i1, offset: o1 },
+                    RegType::TypedGlobalPtr { btf_id: i2, offset: o2 },
+                ) if i1 == i2 => RegType::TypedGlobalPtr { btf_id: *i1, offset: o1.widen(*o2) },
+                (
                     RegType::MapPtr { fd: f1, offset: o1 },
                     RegType::MapPtr { fd: f2, offset: o2 },
                 ) if f1 == f2 => RegType::MapPtr { fd: *f1, offset: o1.widen(*o2) },
@@ -913,6 +979,16 @@ impl VerifierState {
         }
         if self.map_value_lens != other.map_value_lens && !self.map_value_lens.is_empty() {
             self.map_value_lens.clear();
+            changed = true;
+        }
+        if self.typed_global_lens != other.typed_global_lens && !self.typed_global_lens.is_empty() {
+            self.typed_global_lens.clear();
+            changed = true;
+        }
+        if self.typed_global_layouts != other.typed_global_layouts
+            && !self.typed_global_layouts.is_empty()
+        {
+            self.typed_global_layouts.clear();
             changed = true;
         }
         if self.rodata_layouts != other.rodata_layouts && !self.rodata_layouts.is_empty() {

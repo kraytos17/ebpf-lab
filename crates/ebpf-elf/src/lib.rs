@@ -303,6 +303,10 @@ pub const R_BPF_64_32: u32 = 10;
 pub const KFUNC_SRC_REG: u8 = 2;
 /// `src_reg` on `ld_imm_dw` for direct map-value access.
 pub const MAP_VALUE_SRC_REG: u8 = 2;
+/// `src_reg` on `ld_imm_dw` for a `BPF_PSEUDO_BTF_ID` kernel variable.
+pub const BPF_PSEUDO_BTF_ID_SRC_REG: u8 = 3;
+/// Largest staging slot id for a typed global; kept like `MAX_MAP_FD`.
+pub const MAX_TYPED_GLOBAL_ID: u32 = 1024;
 /// Lab-local synthetic helper id for the only modeled kfunc.
 pub const KFUNC_RDONLY_CAST_ID: u32 = 1001;
 
@@ -473,6 +477,72 @@ impl ElfProgram {
             self.bytes[first + 4..first + 8].copy_from_slice(&fd.to_le_bytes());
             self.bytes[first + 12..first + 16].copy_from_slice(&offset.to_le_bytes());
             map_value_relocs.push((decoded_pc(&self.bytes, first), *fd, offset));
+        }
+        Ok(())
+    }
+
+    /// Resolve a `BPF_PSEUDO_BTF_ID` `ld_imm_dw` against target BTF.
+    ///
+    /// The target `VAR` id is written into the low immediate word; the
+    /// staged address is a CLI/VM concern applied after decode. The local
+    /// BTF is used only to turn a section symbol into a variable name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError::MissingBtfIdTarget`] without a target BTF,
+    /// [`ElfError::UnresolvedBtfIdSymbol`] / [`ElfError::UnresolvedBtfIdType`]
+    /// for unknown variables or sizes, [`ElfError::BtfIdOutOfRange`] for a
+    /// too-large id, and [`ElfError::RelocOutOfBounds`] for a bad slot.
+    pub fn resolve_btf_id_relocs(
+        &mut self,
+        local_btf: Option<&Btf>,
+        target_btf: Option<&Btf>,
+        btf_id_relocs: &mut Vec<(usize, u32, u32, String)>,
+    ) -> Result<(), ElfError> {
+        for reloc in &self.relocations {
+            let Some(symbol) = reloc.symbol.as_deref() else {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: None,
+                });
+            };
+            let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
+            if first + 2 * ebpf_isa::RawInsn::SIZE > self.bytes.len()
+                || self.bytes.get(first) != Some(&ebpf_isa::opcode::LD_IMM_DW)
+                || self.bytes.get(first + 1).is_none_or(|b| *b >> 4 != BPF_PSEUDO_BTF_ID_SRC_REG)
+            {
+                return Err(ElfError::UnsupportedReloc {
+                    offset: reloc.offset,
+                    r_type: reloc.r_type,
+                    symbol: Some(symbol.to_string()),
+                });
+            }
+            let target = target_btf.ok_or_else(|| ElfError::MissingBtfIdTarget {
+                symbol: symbol.to_string(),
+                offset: reloc.offset,
+            })?;
+            let var = target.var_by_name(symbol).or_else(|| {
+                let name = local_btf?.var_name_in_section(symbol)?;
+                target.var_by_name(&name)
+            });
+            let Some(var) = var else {
+                return Err(ElfError::UnresolvedBtfIdSymbol {
+                    symbol: symbol.to_string(),
+                    offset: reloc.offset,
+                });
+            };
+            let size = target.var_type_size(var).ok_or_else(|| ElfError::UnresolvedBtfIdType {
+                symbol: var.name.clone(),
+                type_id: var.id,
+                offset: reloc.offset,
+            })?;
+            if var.id > MAX_TYPED_GLOBAL_ID {
+                return Err(ElfError::BtfIdOutOfRange { btf_id: var.id, offset: reloc.offset });
+            }
+            self.bytes[first + 4..first + 8].copy_from_slice(&var.id.to_le_bytes());
+            self.bytes[first + 12..first + 16].fill(0);
+            btf_id_relocs.push((decoded_pc(&self.bytes, first), var.id, size, var.name.clone()));
         }
         Ok(())
     }
@@ -1266,9 +1336,9 @@ impl ElfProgram {
     ///     text_sections: Vec::new(),
     ///     writable_data_sections: Vec::new(),
     /// };
-    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), None).unwrap();
+    /// prog.resolve_all_relocs(&HashMap::new(), &HashMap::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), None, None, &mut Vec::new()).unwrap();
     /// ```
-    // Seven sidecar/table parameters are the link-time contract; keep them explicit.
+    // Nine sidecar/table parameters are the link-time contract; keep them explicit.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_all_relocs(
         &mut self,
@@ -1279,6 +1349,8 @@ impl ElfProgram {
         kfunc_calls: &mut Vec<(usize, u32, String)>,
         map_value_relocs: &mut Vec<(usize, i32, i32)>,
         btf: Option<&Btf>,
+        target_btf: Option<&Btf>,
+        btf_id_relocs: &mut Vec<(usize, u32, u32, String)>,
     ) -> Result<(), ElfError> {
         for reloc in &self.relocations {
             if let Some(symbol) = reloc.symbol.as_ref()
@@ -1298,12 +1370,15 @@ impl ElfProgram {
         let funcs_len = func_entries.len();
         let kfuncs_len = kfunc_calls.len();
         let map_values_len = map_value_relocs.len();
+        let btf_ids_len = btf_id_relocs.len();
         let all = std::mem::take(&mut self.relocations);
         let saved = all.clone();
         let (kfunc_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
             all.into_iter().partition(|reloc| is_kfunc_reloc(&self.bytes, reloc));
         let (map_value_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
             rest.into_iter().partition(|reloc| is_map_value_reloc(&self.bytes, reloc));
+        let (btf_id_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
+            rest.into_iter().partition(|reloc| is_btf_id_reloc(&self.bytes, reloc));
         let (call_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
             rest.into_iter().partition(|reloc| is_call_reloc(&self.bytes, reloc, map_fds, data));
         let (func_rs, rest): (Vec<Relocation>, Vec<Relocation>) =
@@ -1318,6 +1393,10 @@ impl ElfProgram {
             .and_then(|()| {
                 self.relocations = map_value_rs;
                 self.resolve_map_value_relocs(map_fds, map_value_relocs)
+            })
+            .and_then(|()| {
+                self.relocations = btf_id_rs;
+                self.resolve_btf_id_relocs(btf, target_btf, btf_id_relocs)
             })
             .and_then(|()| {
                 self.relocations = map_rs;
@@ -1340,6 +1419,7 @@ impl ElfProgram {
             func_entries.truncate(funcs_len);
             kfunc_calls.truncate(kfuncs_len);
             map_value_relocs.truncate(map_values_len);
+            btf_id_relocs.truncate(btf_ids_len);
         }
         outcome
     }
@@ -1386,6 +1466,18 @@ fn is_kfunc_reloc(bytes: &[u8], reloc: &Relocation) -> bool {
             .ok()
             .and_then(|off| bytes.get(off..off + 2))
             .is_some_and(|slot| slot[0] == ebpf_isa::opcode::JMP_CALL)
+}
+
+/// A BTF-ID load keeps `src_reg = 3` on a `ld_imm_dw` slot with an
+/// `R_BPF_64_64` relocation and a named (possibly section) symbol.
+fn is_btf_id_reloc(bytes: &[u8], reloc: &Relocation) -> bool {
+    reloc.symbol.is_some()
+        && reloc.r_type == Some(R_BPF_64_64)
+        && usize::try_from(reloc.offset).ok().and_then(|off| bytes.get(off..off + 2)).is_some_and(
+            |slot| {
+                slot[0] == ebpf_isa::opcode::LD_IMM_DW && slot[1] >> 4 == BPF_PSEUDO_BTF_ID_SRC_REG
+            },
+        )
 }
 
 /// A direct map-value load keeps `src_reg = 2` on a `ld_imm_dw` slot.
@@ -1512,6 +1604,41 @@ pub enum ElfError {
         /// Byte offset of the relocation in the section.
         offset: u64,
     },
+    /// BTF-ID relocation with no `--target-btf` to resolve against.
+    #[error("BTF-ID relocation needs --target-btf at offset {offset} ({symbol})")]
+    MissingBtfIdTarget {
+        /// Relocation symbol name.
+        symbol: String,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+    /// BTF-ID symbol that is not a `VAR` in target BTF.
+    #[error("unresolved BTF-ID symbol `{symbol}` at offset {offset}")]
+    UnresolvedBtfIdSymbol {
+        /// Relocation symbol or data-section name.
+        symbol: String,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+    /// BTF-ID variable whose value type has no known byte size.
+    #[error("BTF-ID variable `{symbol}` has no size at offset {offset} (type {type_id})")]
+    UnresolvedBtfIdType {
+        /// Variable name.
+        symbol: String,
+        /// Local BTF type id of the variable.
+        type_id: u32,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+    /// BTF id above the staged typed-global ceiling.
+    #[error("BTF id {btf_id} exceeds typed-global ceiling at offset {offset}")]
+    BtfIdOutOfRange {
+        /// Target BTF type id.
+        btf_id: u32,
+        /// Byte offset of the relocation in the section.
+        offset: u64,
+    },
+
     /// Kfunc relocation whose name is not a supported BTF function.
     #[error("unsupported kfunc `{symbol}` at offset {offset}")]
     UnsupportedKfunc {
@@ -1578,7 +1705,23 @@ impl PartialEq for ElfError {
             | (
                 Self::UnresolvedDataSymbol { symbol: a_sym, offset: a_off },
                 Self::UnresolvedDataSymbol { symbol: b_sym, offset: b_off },
+            )
+            | (
+                Self::MissingBtfIdTarget { symbol: a_sym, offset: a_off },
+                Self::MissingBtfIdTarget { symbol: b_sym, offset: b_off },
+            )
+            | (
+                Self::UnresolvedBtfIdSymbol { symbol: a_sym, offset: a_off },
+                Self::UnresolvedBtfIdSymbol { symbol: b_sym, offset: b_off },
             ) => a_sym == b_sym && a_off == b_off,
+            (
+                Self::UnresolvedBtfIdType { symbol: a_sym, type_id: a_ty, offset: a_off },
+                Self::UnresolvedBtfIdType { symbol: b_sym, type_id: b_ty, offset: b_off },
+            ) => a_sym == b_sym && a_ty == b_ty && a_off == b_off,
+            (
+                Self::BtfIdOutOfRange { btf_id: a_id, offset: a_off },
+                Self::BtfIdOutOfRange { btf_id: b_id, offset: b_off },
+            ) => a_id == b_id && a_off == b_off,
             (
                 Self::RelocOutOfBounds { offset: a_off, len: a_len },
                 Self::RelocOutOfBounds { offset: b_off, len: b_len },
@@ -1774,6 +1917,11 @@ fn fold_symbol_value(prog_bytes: &mut [u8], offset: u64, value: u64) -> bool {
         return false;
     };
     if *op != ebpf_isa::opcode::LD_IMM_DW {
+        return false;
+    }
+    // A BTF-ID slot names a VAR, not a section: keep the symbol so the
+    // resolver can look the variable up in target BTF.
+    if prog_bytes.get(first + 1).is_some_and(|b| *b >> 4 == BPF_PSEUDO_BTF_ID_SRC_REG) {
         return false;
     }
     let (Some(lo), Some(hi)) =
@@ -2381,6 +2529,8 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
             None,
+            None,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(&prog.bytes[4..8], &[1, 0, 0, 0]);
@@ -2405,7 +2555,9 @@ mod tests {
                 &mut Vec::new(),
                 &mut Vec::new(),
                 &mut Vec::new(),
-                None
+                None,
+                None,
+                &mut Vec::new()
             )
             .unwrap_err(),
             ElfError::UnsupportedReloc {
@@ -2575,6 +2727,8 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
             None,
+            None,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(calls, vec![0]);
@@ -2735,7 +2889,9 @@ mod tests {
                 &mut Vec::new(),
                 &mut Vec::new(),
                 &mut Vec::new(),
-                None
+                None,
+                None,
+                &mut Vec::new()
             )
             .unwrap_err(),
             ElfError::UnsupportedReloc {
@@ -2794,6 +2950,8 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
             None,
+            None,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(calls, []);
@@ -2817,7 +2975,9 @@ mod tests {
                 &mut funcs,
                 &mut Vec::new(),
                 &mut Vec::new(),
-                None
+                None,
+                None,
+                &mut Vec::new()
             )
             .unwrap_err(),
             ElfError::UnsupportedReloc {
@@ -2846,7 +3006,9 @@ mod tests {
                 &mut funcs,
                 &mut Vec::new(),
                 &mut Vec::new(),
-                None
+                None,
+                None,
+                &mut Vec::new()
             )
             .unwrap_err(),
             ElfError::UnsupportedReloc {
@@ -2856,5 +3018,47 @@ mod tests {
             }
         );
         assert_eq!(funcs, []);
+    }
+
+    /// A BTF-ID slot resolves its section symbol through local BTF and
+    /// takes the target VAR id and size from target BTF.
+    #[test]
+    fn resolve_btf_id_reloc_patches_target_var() {
+        use object::{Object, ObjectSection};
+
+        let bytes = include_bytes!("../../../tests/fixtures/btf_typed_data.o");
+        let obj = object::File::parse(&bytes[..]).unwrap();
+        let btf = parse_btf_section(obj.section_by_name(".BTF").unwrap().data().unwrap()).unwrap();
+        let mut prog = ElfProgram {
+            name: "xdp".into(),
+            prog_type: ProgType::Xdp,
+            bytes: vec![
+                0x18, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            relocations: vec![Relocation {
+                offset: 0,
+                symbol: Some(".rodata".into()),
+                kind: 0,
+                r_type: Some(R_BPF_64_64),
+                addend: 0,
+            }],
+            data_sections: Vec::new(),
+            core_relocations: Vec::new(),
+            text_sections: Vec::new(),
+            writable_data_sections: Vec::new(),
+        };
+        let mut relocs = Vec::new();
+        prog.resolve_btf_id_relocs(Some(&btf), Some(&btf), &mut relocs).unwrap();
+        assert_eq!(relocs, vec![(0, 10, 8, "ro_cfg".to_string())]);
+        assert_eq!(&prog.bytes[4..8], &10u32.to_le_bytes());
+        assert_eq!(&prog.bytes[12..16], &0u32.to_le_bytes());
+        assert_eq!(prog.bytes[1] >> 4, BPF_PSEUDO_BTF_ID_SRC_REG);
+
+        let mut bad = prog.clone();
+        assert_eq!(
+            bad.resolve_btf_id_relocs(Some(&btf), None, &mut Vec::new()).unwrap_err(),
+            ElfError::MissingBtfIdTarget { symbol: ".rodata".into(), offset: 0 }
+        );
     }
 }

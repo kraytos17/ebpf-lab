@@ -54,8 +54,9 @@ pub const UID_GID_RESULT: i64 = 0x0000_1002_0000_0008;
 /// transfer. Keep in sync with `ebpf_elf::KFUNC_RDONLY_CAST_ID`.
 pub const KFUNC_RDONLY_CAST_ID: u32 = 1001;
 pub use memory::{
-    DATA_BASE, MAP_SCRATCH_BASE, MAP_VALUE_BASE, MAP_VALUE_STRIDE, MemError, MemRegion, MemoryView,
-    PACKET_BASE, PacketBuffer, RODATA_BASE, STACK_BASE, STACK_SIZE, XDP_MD_BASE, XDP_MD_LEN,
+    DATA_BASE, MAP_SCRATCH_BASE, MAP_VALUE_BASE, MAP_VALUE_STRIDE, MAX_TYPED_GLOBAL_ID, MemError,
+    MemRegion, MemoryView, PACKET_BASE, PacketBuffer, RODATA_BASE, STACK_BASE, STACK_SIZE,
+    TYPED_GLOBAL_BASE, TYPED_GLOBAL_STRIDE, XDP_MD_BASE, XDP_MD_LEN,
 };
 pub use xdp::{XdpAction, annotate_packet_load, parse_eth, parse_ipv4, run_xdp};
 
@@ -985,6 +986,11 @@ impl Vm {
         for desc in descs {
             self.memory.stage_map_value(desc);
         }
+    }
+
+    /// Stage one read-only typed kernel-global snapshot by BTF id.
+    pub fn install_typed_global(&mut self, btf_id: u32, bytes: &[u8]) {
+        self.memory.stage_typed_global(btf_id, bytes);
     }
 
     /// Stage writable data (`.data`/`.bss` from the object file).
@@ -2353,6 +2359,24 @@ mod tests {
         let insns = decode_program(&bytes).expect("test prog decodes");
         let mut vm = Vm::new_with_builtins(insns);
         assert_eq!(vm.run(10_000), Ok(UID_GID_RESULT));
+    }
+
+    #[test]
+    fn typed_global_load_and_readonly_store() {
+        let stride = i64::try_from(TYPED_GLOBAL_STRIDE).expect("stride fits i64");
+        let base = TYPED_GLOBAL_BASE + 10 * stride;
+        let mut mem = MemoryView::default();
+        mem.stage_typed_global(10, &[1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(mem.load(base, MemSize::W), Ok(1));
+        assert_eq!(mem.load(base + 4, MemSize::W), Ok(2));
+        assert_eq!(
+            mem.load(base + 8, MemSize::W),
+            Err(MemError::OutOfBounds { addr: base + 8, size: 4 })
+        );
+        assert_eq!(
+            mem.store(base, MemSize::W, 3),
+            Err(MemError::ReadOnlyRegion { addr: base, size: 4 })
+        );
     }
 
     #[test]
