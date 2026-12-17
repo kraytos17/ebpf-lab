@@ -91,14 +91,13 @@ pub const fn format_reg(index: usize, reg: &RegType) -> RegSummary {
             };
             RegSummary { r: index, ty: "mut_data_ptr", range, offset: None }
         }
-        RegType::MapValuePtr { fd, offset } => {
+        RegType::MapValuePtr { offset, .. } => {
             let range = match offset {
                 Range::Interval { lo, hi } => Some([*lo, *hi]),
                 Range::Bottom | Range::Top => None,
             };
 
             let ty: &'static str = "map_value_ptr";
-            let _ = fd;
             RegSummary { r: index, ty, range, offset: None }
         }
         RegType::TypedGlobalPtr { offset, .. } => {
