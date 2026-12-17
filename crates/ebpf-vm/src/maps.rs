@@ -939,10 +939,10 @@ mod tests {
             build_stores(vec![MapDesc { fd: i64::MAX, ..hash_desc() }]),
             Err(MapError::FdTooLarge { .. })
         );
-        assert!(matches!(
+        assert_matches!(
             build_stores(vec![MapDesc { fd: MAX_MAP_FD + 1, ..hash_desc() }]),
             Err(MapError::FdTooLarge { fd, .. }) if fd == MAX_MAP_FD + 1
-        ));
+        );
         // The ceiling itself is still accepted.
         let table = build_stores(vec![MapDesc { fd: MAX_MAP_FD, ..hash_desc() }]).unwrap();
         assert_eq!(table.len(), usize::try_from(MAX_MAP_FD).unwrap() + 1);

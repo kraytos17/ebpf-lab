@@ -1027,7 +1027,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(matches!(bounds.as_slice(), []));
+        assert_matches!(bounds.as_slice(), []);
         assert_eq!(total, 2);
     }
 

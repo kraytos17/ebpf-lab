@@ -970,6 +970,7 @@ fn read_payload_u32(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn put_u16(out: &mut Vec<u8>, value: u16, big: bool) {
         out.extend_from_slice(&if big { value.to_be_bytes() } else { value.to_le_bytes() });
@@ -1216,7 +1217,7 @@ mod tests {
         let bytes = include_bytes!("../../../tests/fixtures/reloc_btf.o");
         let parsed = crate::parse_btf(bytes).unwrap();
         assert_eq!(parsed.types.len(), 8);
-        assert!(matches!(parsed.types[0].kind, BtfKind::Int));
+        assert_matches!(parsed.types[0].kind, BtfKind::Int);
         assert_eq!(parsed.types[0].name, "unsigned int");
         assert_eq!(parsed.types[1].kind, BtfKind::Struct);
         assert_eq!(parsed.types[1].name, "bpf_map_def");

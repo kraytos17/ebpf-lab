@@ -1558,13 +1558,10 @@ mod tests {
             w(0xc3, 10, 1, -7, 0),
             w(0x95, 0, 0, 0, 0),
         ];
-        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        assert_matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. })));
         // Reading never-written stack faults like `Load`.
         let uninit = [w(0xb7, 1, 0, 0, 1), w(0xc3, 10, 1, -8, 0), w(0x95, 0, 0, 0, 0)];
-        assert!(matches!(
-            run_asm(&uninit),
-            Err(VmError::Memory(MemError::UninitializedRead { .. }))
-        ));
+        assert_matches!(run_asm(&uninit), Err(VmError::Memory(MemError::UninitializedRead { .. })));
     }
 
     #[test]
@@ -1596,12 +1593,9 @@ mod tests {
             w(0xc3, 10, 2, -7, 0xE1),
             w(0x95, 0, 0, 0, 0),
         ];
-        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        assert_matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. })));
         let uninit = [w(0xb7, 2, 0, 0, 5), w(0xc3, 10, 2, -8, 0xE1), w(0x95, 0, 0, 0, 0)];
-        assert!(matches!(
-            run_asm(&uninit),
-            Err(VmError::Memory(MemError::UninitializedRead { .. }))
-        ));
+        assert_matches!(run_asm(&uninit), Err(VmError::Memory(MemError::UninitializedRead { .. })));
     }
 
     #[test]
@@ -1691,17 +1685,14 @@ mod tests {
             w(0xc3, 10, 1, -7, 0xF1),
             w(0x95, 0, 0, 0, 0),
         ];
-        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        assert_matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. })));
         let uninit = [
             w(0xb7, 0, 0, 0, 0),
             w(0xb7, 1, 0, 0, 2),
             w(0xc3, 10, 1, -8, 0xF1),
             w(0x95, 0, 0, 0, 0),
         ];
-        assert!(matches!(
-            run_asm(&uninit),
-            Err(VmError::Memory(MemError::UninitializedRead { .. }))
-        ));
+        assert_matches!(run_asm(&uninit), Err(VmError::Memory(MemError::UninitializedRead { .. })));
     }
 
     #[test]
@@ -2038,7 +2029,7 @@ mod tests {
         let first = run_builtins(&prog);
         let second = run_builtins(&prog);
         assert_eq!(first, second);
-        assert!(matches!(first, Ok(v) if (0..=i64::from(i32::MAX)).contains(&v)));
+        assert_matches!(first, Ok(v) if (0..=i64::from(i32::MAX)).contains(&v));
     }
 
     #[test]
@@ -2106,7 +2097,7 @@ mod tests {
             w(0x85, 0, 0, 0, 28),
             w(0x95, 0, 0, 0, 0),
         ];
-        assert!(matches!(run_builtins(&prog), Err(VmError::Memory(_))));
+        assert_matches!(run_builtins(&prog), Err(VmError::Memory(_)));
     }
 
     #[test]
@@ -2182,7 +2173,7 @@ mod tests {
             w(0x95, 0, 0, 0, 0),
         ];
         let (_, outcome) = run_packet(&prog, 64);
-        assert!(matches!(outcome, Err(VmError::Memory(_))));
+        assert_matches!(outcome, Err(VmError::Memory(_)));
     }
 
     /// `call 44` with `delta` on a packet of `content`; returns the

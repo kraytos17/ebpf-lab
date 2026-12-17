@@ -3808,10 +3808,10 @@ mod tests {
         ];
         let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
         let config = super::VerifyConfig::default().with_call_sites(vec![1]);
-        assert!(matches!(
+        assert_matches!(
             super::verify_with_config(&insns, &cfg, &config),
             Err(VerifyError::TypeMismatch { register: 1, .. })
-        ));
+        );
     }
 
     /// A callee must initialize r0 on every return path.
@@ -4122,19 +4122,19 @@ mod tests {
         super::check_and_transfer(0, &load(4), &mut state, helpers).unwrap();
         let whole = Insn::Load { size: MemSize::Dw, dst: Reg(2), base: Reg(1), offset: 0 };
         super::check_and_transfer(0, &whole, &mut state, helpers).unwrap();
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &load(0), &mut state, helpers).unwrap_err(),
             VerifyError::TypedGlobalMemberOutOfBounds { .. }
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             super::check_and_transfer(0, &load(8), &mut state, helpers).unwrap_err(),
             VerifyError::TypedGlobalOutOfBounds { .. }
-        ));
+        );
         let store = Insn::Store { size: MemSize::W, base: Reg(1), offset: 0, src: Operand::Imm(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
             VerifyError::TypedGlobalReadOnlyStore { .. }
-        ));
+        );
     }
 
     /// The kfunc signature is pointer identity; direct map values are
@@ -4152,15 +4152,15 @@ mod tests {
         assert_eq!(state.regs[0], RegType::MapPtr { fd: 1, offset: Range::exact(0) });
         let mut scalar = VerifierState::initial();
         scalar.regs[1] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut scalar, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
-        ));
+        );
         let mut bare = VerifierState::initial();
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
             VerifyError::UninitRegister { .. }
-        ));
+        );
 
         let mut state = VerifierState::initial();
         state.map_value_lens = vec![0, 8];
@@ -4168,15 +4168,15 @@ mod tests {
         let load = Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset: 0 };
         super::check_and_transfer(0, &load, &mut state, helpers).unwrap();
         let past = Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset: 8 };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &past, &mut state, helpers).unwrap_err(),
             VerifyError::MapValueOutOfBounds { .. }
-        ));
+        );
         let store = Insn::Store { size: MemSize::W, base: Reg(1), offset: 0, src: Operand::Imm(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &store, &mut state, helpers).unwrap_err(),
             VerifyError::MapValueReadOnlyStore { .. }
-        ));
+        );
 
         let addr = ebpf_vm::memory::MAP_VALUE_BASE
             + i64::try_from(ebpf_vm::memory::MAP_VALUE_STRIDE).unwrap();
@@ -4223,10 +4223,10 @@ mod tests {
         let mut plain = VerifierState::initial();
         plain.data_len = Some(8);
         plain.regs[1] = RegType::DataPtr { offset: Range::exact(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &load(2), &mut plain, helpers).unwrap_err(),
             VerifyError::MisalignedAccess { .. }
-        ));
+        );
         // The same cross-member shape stays legal for a writable store:
         // the refinement is load-only.
         let mut writable = VerifierState::initial();
@@ -4307,10 +4307,10 @@ mod tests {
         // applies, proving the fallback reached the alignment stage).
         let mut plain = VerifierState::initial_with_maps(vec![None, Some(desc(None))]);
         plain.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_value_bounds(&plain, 1, Range::exact(2), MemSize::W, 0),
             Err(VerifyError::MisalignedAccess { .. })
-        ));
+        );
         // Ranged start inside one member verifies; a span past the
         // value end rejects out-of-bounds (bounds before alignment
         // and membership, same priority as the VM).
@@ -4464,19 +4464,19 @@ mod tests {
         );
         // Uninitialized addend rejects before touching memory.
         mapped.regs[2] = RegType::NotInit;
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &add, &mut mapped, helpers).unwrap_err(),
             VerifyError::UninitRegister { .. }
-        ));
+        );
         // Stack add over never-written bytes rejects like `Load`.
         let mut stack = VerifierState::initial();
         stack.regs[1] = RegType::Scalar(Range::exact(1));
         let stack_add =
             Insn::AtomicAdd { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &stack_add, &mut stack, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
-        ));
+        );
     }
 
     /// Fetch-add transfer: the region discipline is the atomic one, and
@@ -4523,10 +4523,10 @@ mod tests {
         stack.regs[1] = RegType::Scalar(Range::exact(1));
         let stack_fetch =
             Insn::FetchAdd { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &stack_fetch, &mut stack, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
-        ));
+        );
         assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
     }
 
@@ -4579,10 +4579,10 @@ mod tests {
         let mut stack = VerifierState::initial();
         stack.regs[1] = RegType::Scalar(Range::exact(1));
         let stack_xchg = Insn::Xchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &stack_xchg, &mut stack, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
-        ));
+        );
         assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
         stack.mark_stack_range(504, 511);
         super::check_and_transfer(0, &stack_xchg, &mut stack, helpers).unwrap();
@@ -4624,10 +4624,10 @@ mod tests {
         let mut stack_uninit = VerifierState::initial();
         stack_uninit.regs[0] = RegType::Scalar(Range::exact(5));
         stack_uninit.regs[1] = RegType::Scalar(Range::exact(1));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &cmp, &mut stack_uninit, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
-        ));
+        );
         assert_eq!(stack_uninit.regs[0], RegType::Scalar(Range::exact(5)));
         let layout = BtfValueLayout {
             size: 8,
@@ -4685,41 +4685,41 @@ mod tests {
         assert_eq!(state.regs[0], RegType::Scalar(Range::exact(0)));
         // Scalar `r1` is not a context: invalid, not uninitialized.
         state.regs[1] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
             VerifyError::InvalidTailCall { .. }
-        ));
+        );
         // Uninitialized `r1` reads as uninitialized.
         let mut plain = VerifierState::initial_with_maps(vec![None, Some(prog_desc())]);
         plain.regs[2] = RegType::Scalar(Range::exact(1));
         plain.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
             VerifyError::UninitRegister { reg: 1, .. }
-        ));
+        );
         // Non-prog-array fd and pointer index are malformed calls.
         let mut hashy = VerifierState::initial_xdp(Some(64), vec![None, Some(hash_desc())]);
         hashy.regs[2] = RegType::Scalar(Range::exact(1));
         hashy.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut hashy, helpers).unwrap_err(),
             VerifyError::InvalidTailCall { .. }
-        ));
+        );
         let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         ptr_idx.regs[2] = RegType::Scalar(Range::exact(1));
         ptr_idx.regs[3] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
             VerifyError::InvalidTailCall { .. }
-        ));
+        );
         // Unknown exact fd rejects like the other map helpers.
         let mut bad_fd = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         bad_fd.regs[2] = RegType::Scalar(Range::exact(99));
         bad_fd.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
             VerifyError::BadMapFd { .. }
-        ));
+        );
     }
 
     /// Redirect-map transfer: exact devmap fd plus initialized scalar
@@ -4755,35 +4755,35 @@ mod tests {
         hashy.regs[1] = RegType::Scalar(Range::exact(1));
         hashy.regs[2] = RegType::Scalar(Range::exact(0));
         hashy.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut hashy, helpers).unwrap_err(),
             VerifyError::InvalidRedirectMap { .. }
-        ));
+        );
         let mut ptr_idx = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         ptr_idx.regs[1] = RegType::Scalar(Range::exact(1));
         ptr_idx.regs[2] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
         ptr_idx.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut ptr_idx, helpers).unwrap_err(),
             VerifyError::InvalidRedirectMap { .. }
-        ));
+        );
         // Uninitialized fd reads as uninitialized.
         let mut plain = VerifierState::initial_with_maps(vec![None, Some(prog_desc())]);
         plain.regs[2] = RegType::Scalar(Range::exact(0));
         plain.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
             VerifyError::UninitRegister { reg: 1, .. }
-        ));
+        );
         // Unknown exact fd rejects like the other map helpers.
         let mut bad_fd = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
         bad_fd.regs[1] = RegType::Scalar(Range::exact(99));
         bad_fd.regs[2] = RegType::Scalar(Range::exact(0));
         bad_fd.regs[3] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bad_fd, helpers).unwrap_err(),
             VerifyError::BadMapFd { .. }
-        ));
+        );
         // Fuzzy fd still falls through exact 4: every runtime path
         // yields 4, so there is no miss value to join.
         let mut fuzzy = VerifierState::initial_xdp(Some(64), vec![None, Some(prog_desc())]);
@@ -4812,10 +4812,10 @@ mod tests {
         // Stack path unchanged: uninitialized bytes still reject.
         let mut plain = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         plain.regs[2] = RegType::StackPtr { offset: -8 };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&plain, Reg(2), 4, 0),
             Err(VerifyError::UninitStackRead { .. })
-        ));
+        );
         // Packet base: in-bounds accepts, past-the-end and missing
         // packet reject with the packet errors.
         let mut pkt = VerifierState::initial_xdp(Some(64), vec![None, Some(desc())]);
@@ -4829,10 +4829,10 @@ mod tests {
         );
         let mut no_pkt = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         no_pkt.regs[2] = RegType::PacketPtr { offset: Range::exact(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&no_pkt, Reg(2), 4, 0),
             Err(VerifyError::NoPacketContext { .. })
-        ));
+        );
         // Staged-data base: in-bounds accepts, missing data and
         // overrun reject with the data errors.
         let mut data = VerifierState::initial_with_maps(vec![None, Some(desc())]);
@@ -4841,17 +4841,17 @@ mod tests {
         super::check_map_ptr(&data, Reg(2), 4, 0).unwrap();
         let mut no_data = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         no_data.regs[2] = RegType::DataPtr { offset: Range::exact(0) };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&no_data, Reg(2), 4, 0),
             Err(VerifyError::NoDataContext { .. })
-        ));
+        );
         let mut data_oob = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         data_oob.data_len = Some(64);
         data_oob.regs[2] = RegType::DataPtr { offset: Range::exact(61) };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&data_oob, Reg(2), 4, 0),
             Err(VerifyError::DataOutOfBounds { .. })
-        ));
+        );
         // Scratch base (a proven map value): in-bounds accepts
         // against the value size, past-the-value rejects.
         let mut scratch = VerifierState::initial_with_maps(vec![None, Some(desc())]);
@@ -4859,31 +4859,31 @@ mod tests {
         super::check_map_ptr(&scratch, Reg(2), 4, 0).unwrap();
         let mut scratch_oob = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         scratch_oob.regs[2] = RegType::MapPtr { fd: 1, offset: Range::exact(8) };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&scratch_oob, Reg(2), 4, 0),
             Err(VerifyError::MapValueOutOfBounds { .. })
-        ));
+        );
         // Everything else keeps its existing error: scalars and the
         // context pointer are type mismatches, nullable pointers
         // stay nullable, uninitialized stays uninitialized.
         let mut other = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         other.regs[2] = RegType::Scalar(Range::exact(1));
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&other, Reg(2), 4, 0),
             Err(VerifyError::TypeMismatch { .. })
-        ));
+        );
         let mut null = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         null.regs[2] = RegType::MaybeMapPtr { fd: 1 };
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&null, Reg(2), 4, 0),
             Err(VerifyError::TypeMismatch { .. })
-        ));
+        );
         let mut uninit = VerifierState::initial_with_maps(vec![None, Some(desc())]);
         uninit.regs[2] = RegType::NotInit;
-        assert!(matches!(
+        assert_matches!(
             super::check_map_ptr(&uninit, Reg(2), 4, 0),
             Err(VerifyError::UninitRegister { .. })
-        ));
+        );
     }
 
     /// Map-pointer arithmetic: `Mov` copies fd and offset whole, and
@@ -4993,29 +4993,29 @@ mod tests {
         params.regs[2] = RegType::StackPtr { offset: -8 };
         params.regs[3] = RegType::Scalar(Range::exact(24));
         params.regs[4] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut params, helpers).unwrap_err(),
             VerifyError::InvalidRedirectNeigh { .. }
-        ));
+        );
         // Nonzero flags contradict the uapi reservation: reject.
         let mut flags = VerifierState::initial_xdp(Some(64), Vec::new());
         flags.regs[1] = RegType::Scalar(Range::exact(1));
         flags.regs[2] = RegType::Scalar(Range::exact(0));
         flags.regs[3] = RegType::Scalar(Range::exact(0));
         flags.regs[4] = RegType::Scalar(Range::exact(1));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut flags, helpers).unwrap_err(),
             VerifyError::InvalidRedirectNeigh { .. }
-        ));
+        );
         // Uninitialized ifindex reads as uninitialized.
         let mut plain = VerifierState::initial();
         plain.regs[2] = RegType::Scalar(Range::exact(0));
         plain.regs[3] = RegType::Scalar(Range::exact(0));
         plain.regs[4] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut plain, helpers).unwrap_err(),
             VerifyError::UninitRegister { reg: 1, .. }
-        ));
+        );
     }
 
     /// `bpf_loop` with an exact trip count verifies the callback with the
@@ -5070,9 +5070,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(caller.regs[0], RegType::Scalar(Range::Interval { lo: 0, hi: 4 }));
-        assert!(matches!(caller.regs[1], RegType::Scalar(Range::Top)));
-        assert!(matches!(caller.regs[2], RegType::Scalar(Range::Top)));
-        assert!(matches!(caller.regs[3], RegType::StackPtr { offset: -8 }));
+        assert_matches!(caller.regs[1], RegType::Scalar(Range::Top));
+        assert_matches!(caller.regs[2], RegType::Scalar(Range::Top));
+        assert_matches!(caller.regs[3], RegType::StackPtr { offset: -8 });
         assert_eq!(caller.regs[6], RegType::Scalar(Range::exact(9)));
         assert_eq!(caller.regs[10], RegType::StackPtr { offset: 0 });
         // Two-insn body: 4 iterations compose to 8.
@@ -5278,10 +5278,10 @@ mod tests {
         super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
         // 600-byte stack buffer overflows the frame.
         state.regs[2] = RegType::Scalar(Range::exact(600));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
             VerifyError::StackOverflow { .. }
-        ));
+        );
         state.regs[2] = RegType::Scalar(Range::exact(4));
         // Unmarked bytes reject like `Load`.
         let mut fresh = VerifierState::initial();
@@ -5290,10 +5290,10 @@ mod tests {
         fresh.regs[3] = RegType::Scalar(Range::exact(0));
         fresh.regs[4] = RegType::Scalar(Range::exact(0));
         fresh.regs[5] = RegType::Scalar(Range::exact(0));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut fresh, helpers).unwrap_err(),
             VerifyError::UninitStackRead { .. }
-        ));
+        );
         // Pointer size rejects.
         let mut ptr_size = VerifierState::initial();
         ptr_size.regs[1] = RegType::StackPtr { offset: -8 };
@@ -5302,10 +5302,10 @@ mod tests {
         ptr_size.regs[4] = RegType::Scalar(Range::exact(0));
         ptr_size.regs[5] = RegType::Scalar(Range::exact(0));
         ptr_size.mark_stack_range(496, 511);
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut ptr_size, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
-        ));
+        );
     }
 
     /// Csum-diff region coverage beyond the stack: packet bounds,
@@ -5326,10 +5326,10 @@ mod tests {
         packet.regs[5] = RegType::Scalar(Range::exact(0));
         super::check_and_transfer(0, &call, &mut packet, helpers).unwrap();
         packet.regs[2] = RegType::Scalar(Range::exact(5));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut packet, helpers).unwrap_err(),
             VerifyError::PacketOutOfBounds { .. }
-        ));
+        );
         // Map value: in-bounds verifies, past-`value_size` rejects.
         let desc = ebpf_vm::MapDesc {
             fd: 1,
@@ -5349,10 +5349,10 @@ mod tests {
         mapped.regs[5] = RegType::Scalar(Range::exact(0));
         super::check_and_transfer(0, &call, &mut mapped, helpers).unwrap();
         mapped.regs[2] = RegType::Scalar(Range::exact(9));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut mapped, helpers).unwrap_err(),
             VerifyError::MapValueOutOfBounds { .. }
-        ));
+        );
     }
 
     /// Csum-replace transfer: in-bounds offset with exact size 2
@@ -5382,46 +5382,46 @@ mod tests {
         super::check_and_transfer(0, &call, &mut state, helpers).unwrap();
         // Offset 63 leaves 1 byte: the 2-byte field rejects.
         let (mut state, call) = placed(10, 63, 2);
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
             VerifyError::PacketOutOfBounds { .. }
-        ));
+        );
         // `Top` offset cannot be bounded: rejects.
         let mut top = VerifierState::initial_xdp(Some(64), Vec::new());
         top.regs[2] = RegType::Scalar(Range::Top);
         top.regs[3] = RegType::Scalar(Range::exact(1));
         top.regs[4] = RegType::Scalar(Range::exact(2));
         top.regs[5] = RegType::Scalar(Range::exact(2));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &Insn::Call { func: 10 }, &mut top, helpers).unwrap_err(),
             VerifyError::PacketOutOfBounds { .. }
-        ));
+        );
         // Range crossing below zero rejects even though the top fits.
         let mut crossing = VerifierState::initial_xdp(Some(64), Vec::new());
         crossing.regs[2] = RegType::Scalar(Range::Interval { lo: -5, hi: 10 });
         crossing.regs[3] = RegType::Scalar(Range::exact(1));
         crossing.regs[4] = RegType::Scalar(Range::exact(2));
         crossing.regs[5] = RegType::Scalar(Range::exact(2));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &Insn::Call { func: 10 }, &mut crossing, helpers)
                 .unwrap_err(),
             VerifyError::PacketOutOfBounds { .. }
-        ));
+        );
         // Bad sizes (`3`, and `l4` flags `3`) reject fail-closed.
         for (func, size) in [(10u32, 3i64), (11u32, 3i64)] {
             let (mut state, call) = placed(func, 24, size);
-            assert!(matches!(
+            assert_matches!(
                 super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
                 VerifyError::InvalidCsumReplace { .. }
-            ));
+            );
         }
         // Pointer offset rejects with a type error, not bounds.
         let (mut state, call) = placed(10, 24, 2);
         state.regs[2] = RegType::StackPtr { offset: -8 };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut state, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
-        ));
+        );
     }
 
     /// Adjust-head transfer: exact in-bounds delta updates the staged
@@ -5450,10 +5450,10 @@ mod tests {
             base: ebpf_isa::Reg(3),
             offset: 0,
         };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(1, &load, &mut state, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
-        ));
+        );
         // Shrink to exactly empty verifies (length 0).
         let mut empty = VerifierState::initial_xdp(Some(54), Vec::new());
         empty.regs[2] = RegType::Scalar(Range::exact(54));
@@ -5474,17 +5474,17 @@ mod tests {
         // A ranged delta cannot name an exact length: rejects.
         let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
         fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -4, hi: 4 });
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
             VerifyError::InvalidXdpAdjust { .. }
-        ));
+        );
         // No packet context rejects before the delta is even read.
         let mut bare = VerifierState::initial();
         bare.regs[2] = RegType::Scalar(Range::exact(-4));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
             VerifyError::NoPacketContext { .. }
-        ));
+        );
     }
 
     /// Adjust-tail transfer: exact in-bounds delta updates the staged
@@ -5513,10 +5513,10 @@ mod tests {
             base: ebpf_isa::Reg(3),
             offset: 0,
         };
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(1, &load, &mut state, helpers).unwrap_err(),
             VerifyError::TypeMismatch { .. }
-        ));
+        );
         // Shrink to exactly empty verifies (length 0).
         let mut empty = VerifierState::initial_xdp(Some(54), Vec::new());
         empty.regs[2] = RegType::Scalar(Range::exact(54));
@@ -5537,17 +5537,17 @@ mod tests {
         // A ranged delta cannot name an exact length: rejects.
         let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
         fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -4, hi: 4 });
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
             VerifyError::InvalidXdpAdjust { .. }
-        ));
+        );
         // No packet context rejects before the delta is even read.
         let mut bare = VerifierState::initial();
         bare.regs[2] = RegType::Scalar(Range::exact(-4));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
             VerifyError::NoPacketContext { .. }
-        ));
+        );
     }
 
     /// Adjust-meta transfer: exact in-bounds delta updates the staged
@@ -5603,17 +5603,17 @@ mod tests {
         // A ranged delta cannot name an exact length: rejects.
         let mut fuzzy = VerifierState::initial_xdp(Some(54), Vec::new());
         fuzzy.regs[2] = RegType::Scalar(Range::Interval { lo: -8, hi: 8 });
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut fuzzy, helpers).unwrap_err(),
             VerifyError::InvalidXdpAdjust { .. }
-        ));
+        );
         // No packet context rejects before the delta is even read.
         let mut bare = VerifierState::initial();
         bare.regs[2] = RegType::Scalar(Range::exact(-8));
-        assert!(matches!(
+        assert_matches!(
             super::check_and_transfer(0, &call, &mut bare, helpers).unwrap_err(),
             VerifyError::NoPacketContext { .. }
-        ));
+        );
     }
 
     /// Redirect transfer: exact `XDP_REDIRECT` with no register

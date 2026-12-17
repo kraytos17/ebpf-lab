@@ -1074,6 +1074,7 @@ fn instruction_patch(
 mod tests {
     use super::*;
     use crate::parse_btf_section;
+    use std::assert_matches;
 
     fn word(out: &mut Vec<u8>, n: u32, big: bool) {
         out.extend_from_slice(&if big { n.to_be_bytes() } else { n.to_le_bytes() });
@@ -1151,10 +1152,10 @@ mod tests {
             );
             assert_eq!(patched_imm(&programs[0].1, big), 4);
             let before = programs.clone();
-            assert!(matches!(
+            assert_matches!(
                 apply_core_relocations(&[r], &local, &target, &mut programs),
                 Err(CoreRelocError::InvalidInstruction { .. })
-            ));
+            );
             assert_eq!(programs, before);
         }
     }
@@ -1203,7 +1204,7 @@ mod tests {
             assert_eq!(patched_imm(&programs[0].1, false), 0);
         }
         let mut programs = vec![(".text".into(), mov(0, false))];
-        assert!(matches!(
+        assert_matches!(
             apply_core_relocations(
                 &[reloc(CoreRelocKind::FieldExists, "0:8", 2, 0)],
                 &local,
@@ -1211,8 +1212,8 @@ mod tests {
                 &mut programs
             ),
             Err(CoreRelocError::InvalidAccess { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             apply_core_relocations(
                 &[reloc(CoreRelocKind::TypeIdLocal, "1", 2, 0)],
                 &local,
@@ -1220,7 +1221,7 @@ mod tests {
                 &mut programs
             ),
             Err(CoreRelocError::InvalidAccess { .. })
-        ));
+        );
     }
 
     #[test]
@@ -1267,7 +1268,7 @@ mod tests {
         ] {
             let mut programs = vec![(".text".into(), mov(original, false))];
             let before = programs.clone();
-            assert!(matches!(
+            assert_matches!(
                 apply_core_relocations(
                     &[reloc(kind, access, id, 0)],
                     &local,
@@ -1275,7 +1276,7 @@ mod tests {
                     &mut programs
                 ),
                 Err(CoreRelocError::TargetNotFound { .. })
-            ));
+            );
             assert_eq!(programs, before);
         }
         for (kind, access, id) in
@@ -1299,12 +1300,12 @@ mod tests {
         target.types.push(duplicate);
         let r = reloc(CoreRelocKind::FieldByteOffset, "0:0", 2, 0);
         let mut programs = vec![(".text".into(), mov(0, false))];
-        assert!(matches!(
+        assert_matches!(
             apply_core_relocations(std::slice::from_ref(&r), &local, &target, &mut programs),
             Err(CoreRelocError::AmbiguousTarget { .. })
-        ));
+        );
         target.types.pop();
-        assert!(matches!(
+        assert_matches!(
             apply_core_relocations(
                 &[reloc(CoreRelocKind::FieldByteOffset, "0:0", 2, 1)],
                 &local,
@@ -1312,11 +1313,11 @@ mod tests {
                 &mut programs
             ),
             Err(CoreRelocError::InvalidInstruction { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             apply_core_relocations(&[r.clone(), r], &local, &target, &mut programs),
             Err(CoreRelocError::InvalidInstruction { .. })
-        ));
+        );
     }
 
     #[test]
@@ -1366,7 +1367,7 @@ mod tests {
             .unwrap();
             assert_eq!(patched_imm(&programs[0].1, big), 32);
             let mut programs = vec![(".text".into(), mov(0, big))];
-            assert!(matches!(
+            assert_matches!(
                 apply_core_relocations(
                     &[reloc(CoreRelocKind::FieldByteOffset, "0:0:0:3", 2, 0)],
                     &local,
@@ -1374,7 +1375,7 @@ mod tests {
                     &mut programs
                 ),
                 Err(CoreRelocError::InvalidAccess { .. })
-            ));
+            );
         }
     }
 
@@ -1524,10 +1525,10 @@ mod tests {
                 .unwrap();
             assert_eq!(&programs[0].1[2..4], if big { &[0, 4] } else { &[4, 0] });
             let mut programs = vec![(".text".into(), vec![0x18, 0, 0, 0, 0, 0, 0, 0])];
-            assert!(matches!(
+            assert_matches!(
                 apply_core_relocations(&[r], &local, &target, &mut programs),
                 Err(CoreRelocError::InvalidInstruction { .. })
-            ));
+            );
         }
     }
 
@@ -1538,7 +1539,7 @@ mod tests {
         target.types[0].size_or_type = 8;
         let mut programs = vec![(".text".into(), vec![0x61, 0, 0, 0, 0, 0, 0, 0])];
         let before = programs.clone();
-        assert!(matches!(
+        assert_matches!(
             apply_core_relocations(
                 &[reloc(CoreRelocKind::FieldByteOffset, "0:0", 2, 0)],
                 &local,
@@ -1546,7 +1547,7 @@ mod tests {
                 &mut programs
             ),
             Err(CoreRelocError::IncompatibleMemoryAccess { .. })
-        ));
+        );
         assert_eq!(programs, before);
     }
 

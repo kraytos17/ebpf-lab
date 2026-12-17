@@ -28,7 +28,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "ebpf-cfg"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "ebpf-isa",
  "petgraph",
@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "ebpf-disasm"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "ebpf-isa",
 ]
 
 [[package]]
 name = "ebpf-isa"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ebpf-ssa"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "ebpf-cfg",
  "ebpf-isa",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "ebpf-verifier"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "ebpf-cfg",
  "ebpf-disasm",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "ebpf-vm"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "ebpf-isa",
  "serde",

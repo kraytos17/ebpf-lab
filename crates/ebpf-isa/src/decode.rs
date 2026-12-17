@@ -266,10 +266,10 @@ mod tests {
         // `ST`-class atomic mode (immediate source is never atomic).
         let st_class = word(0xc2, 0x0a, -8, 10);
         for bytes in [other_op, xchg_no_fetch, cmpxchg_no_fetch, narrow, st_class] {
-            assert!(matches!(
+            assert_matches!(
                 decode_program(&bytes).unwrap_err(),
                 DecodeError::UnsupportedAtomic { .. }
-            ));
+            );
         }
     }
 

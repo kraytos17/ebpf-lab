@@ -2634,10 +2634,10 @@ mod tests {
         assert_eq!(&prog.bytes[4..8], &1001i32.to_le_bytes());
         assert_eq!(prog.bytes[1], 0x20);
         let mut bad = kfunc_prog("bpf_unknown");
-        assert!(matches!(
+        assert_matches!(
             bad.resolve_kfunc_relocs(None, &mut Vec::new()).unwrap_err(),
             ElfError::UnsupportedKfunc { .. }
-        ));
+        );
     }
 
     #[test]
@@ -2650,10 +2650,10 @@ mod tests {
         assert_eq!(&prog.bytes[12..16], &4i32.to_le_bytes());
         assert_eq!(prog.bytes[1], 0x21);
         let mut bad = map_value_prog("nope");
-        assert!(matches!(
+        assert_matches!(
             bad.resolve_map_value_relocs(&fds(), &mut Vec::new()).unwrap_err(),
             ElfError::UnresolvedMapValueSymbol { .. }
-        ));
+        );
     }
 
     /// One `call -1` (pseudo-call source bit) plus `exit`, with a `.text`
