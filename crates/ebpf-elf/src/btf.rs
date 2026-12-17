@@ -248,7 +248,6 @@ impl Btf {
         section_size: usize,
     ) -> Option<ebpf_isa::BtfValueLayout> {
         let datasec = self.datasec_by_name(section_name)?;
-
         let mut start = 0;
         for _ in 0..usize::from(datasec.vlen) {
             let type_id = read_u32(self.byte_order, &datasec.payload, start).ok()?;
@@ -336,6 +335,7 @@ impl Btf {
             if var.kind != BtfKind::Var || var.name != var_name {
                 continue;
             }
+
             let offset = usize::try_from(offset).ok()?;
             let size = usize::try_from(size).ok()?;
             return offset.checked_add(size).filter(|&end| end <= section_size).map(|_| offset);
