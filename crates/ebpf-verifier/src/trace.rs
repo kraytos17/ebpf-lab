@@ -96,19 +96,18 @@ pub const fn format_reg(index: usize, reg: &RegType) -> RegSummary {
                 Range::Interval { lo, hi } => Some([*lo, *hi]),
                 Range::Bottom | Range::Top => None,
             };
-            
+
             let ty: &'static str = "map_value_ptr";
             let _ = fd;
             RegSummary { r: index, ty, range, offset: None }
         }
-        RegType::TypedGlobalPtr { btf_id, offset } => {
+        RegType::TypedGlobalPtr { offset, .. } => {
             let range = match offset {
                 Range::Interval { lo, hi } => Some([*lo, *hi]),
                 Range::Bottom | Range::Top => None,
             };
-            
+
             let ty: &'static str = "typed_global_ptr";
-            let _ = btf_id;
             RegSummary { r: index, ty, range, offset: None }
         }
         RegType::MetaPtr { offset } => {
