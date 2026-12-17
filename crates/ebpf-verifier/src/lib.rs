@@ -29,7 +29,7 @@ use thiserror::Error;
 
 pub use ebpf_vm::maps::{MapDesc, MapError, MapType};
 pub use refine::refine;
-pub use state::{Range, RegType, StackSlot, VerifierState};
+pub use state::{DataLayout, Range, RegType, StackSlot, VerifierState};
 pub use trace::{RegSummary, StackSummary, TraceEntry};
 pub use verify::{
     HelperSignature, HelperSignatureRegistry, KtimeNs, MapDelete, MapLookup, MapUpdate, PrandomU32,
@@ -276,6 +276,24 @@ pub enum VerifyError {
         "data out of bounds at pc {pc}: offset {offset} size {size} exceeds data length {data_len}"
     )]
     DataOutOfBounds {
+        /// PC of the offending instruction.
+        pc: usize,
+        /// Byte offset from the staged data start.
+        offset: i32,
+        /// Access width in bytes.
+        size: u8,
+        /// Staged data length.
+        data_len: usize,
+    },
+
+    /// Data load crossing a BTF member boundary. The access fits the
+    /// staged section, but no single struct or union member contains
+    /// it. Whole-layout accesses always pass; sections without a
+    /// staged BTF layout keep length bounds.
+    #[error(
+        "data member out of bounds at pc {pc}: offset {offset} size {size} crosses a member boundary (data length {data_len})"
+    )]
+    DataMemberOutOfBounds {
         /// PC of the offending instruction.
         pc: usize,
         /// Byte offset from the staged data start.

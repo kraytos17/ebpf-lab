@@ -540,6 +540,22 @@ pub struct VerifierState {
     /// context: metadata loads and `adjust_meta` reject). Joins keep it
     /// when both sides agree, like `packet_len`.
     pub meta_len: Option<usize>,
+    /// BTF layouts of typed globals in the concatenated read-only image.
+    /// Immutable configuration: joins keep them when both sides agree.
+    pub rodata_layouts: Vec<DataLayout>,
+    /// BTF layouts of typed globals in the concatenated writable image.
+    pub writable_data_layouts: Vec<DataLayout>,
+}
+
+/// One typed global's offset in a concatenated staged data image and
+/// its BTF byte geometry. The offset is relative to the region base,
+/// exactly like [`RegType::DataPtr`] offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataLayout {
+    /// Byte offset of the typed global from the staged region base.
+    pub offset: usize,
+    /// Byte geometry of the global's value type.
+    pub layout: ebpf_isa::BtfValueLayout,
 }
 
 impl VerifierState {
@@ -562,6 +578,8 @@ impl VerifierState {
             data_len: None,
             writable_data_len: None,
             meta_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
         }
     }
 
@@ -581,6 +599,8 @@ impl VerifierState {
             data_len: None,
             writable_data_len: None,
             meta_len: packet_len.map(|_| 0),
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
         }
     }
 
@@ -651,8 +671,29 @@ impl VerifierState {
         let data_len = if a.data_len == b.data_len { a.data_len } else { None };
         let writable_data_len =
             if a.writable_data_len == b.writable_data_len { a.writable_data_len } else { None };
+
         let meta_len = if a.meta_len == b.meta_len { a.meta_len } else { None };
-        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len, meta_len }
+        let rodata_layouts = if a.rodata_layouts == b.rodata_layouts {
+            a.rodata_layouts.clone()
+        } else {
+            Vec::new()
+        };
+        let writable_data_layouts = if a.writable_data_layouts == b.writable_data_layouts {
+            a.writable_data_layouts.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            regs,
+            stack_init,
+            maps,
+            packet_len,
+            data_len,
+            writable_data_len,
+            meta_len,
+            rodata_layouts,
+            writable_data_layouts,
+        }
     }
 
     /// Widen two states at a loop header: widen each scalar register,
@@ -691,8 +732,29 @@ impl VerifierState {
         } else {
             None
         };
+
         let meta_len = if old.meta_len == new.meta_len { old.meta_len } else { None };
-        Self { regs, stack_init, maps, packet_len, data_len, writable_data_len, meta_len }
+        let rodata_layouts = if old.rodata_layouts == new.rodata_layouts {
+            old.rodata_layouts.clone()
+        } else {
+            Vec::new()
+        };
+        let writable_data_layouts = if old.writable_data_layouts == new.writable_data_layouts {
+            old.writable_data_layouts.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            regs,
+            stack_init,
+            maps,
+            packet_len,
+            data_len,
+            writable_data_len,
+            meta_len,
+            rodata_layouts,
+            writable_data_layouts,
+        }
     }
 
     /// Join `other` into `self` in place. Returns true if anything changed.
@@ -732,6 +794,16 @@ impl VerifierState {
         if self.meta_len != other.meta_len && self.meta_len.is_some() {
             // Same immutable-configuration discipline as `packet_len`.
             self.meta_len = None;
+            changed = true;
+        }
+        if self.rodata_layouts != other.rodata_layouts && !self.rodata_layouts.is_empty() {
+            self.rodata_layouts.clear();
+            changed = true;
+        }
+        if self.writable_data_layouts != other.writable_data_layouts
+            && !self.writable_data_layouts.is_empty()
+        {
+            self.writable_data_layouts.clear();
             changed = true;
         }
         changed
@@ -790,6 +862,16 @@ impl VerifierState {
         }
         if self.writable_data_len != other.writable_data_len && self.writable_data_len.is_some() {
             self.writable_data_len = None;
+            changed = true;
+        }
+        if self.rodata_layouts != other.rodata_layouts && !self.rodata_layouts.is_empty() {
+            self.rodata_layouts.clear();
+            changed = true;
+        }
+        if self.writable_data_layouts != other.writable_data_layouts
+            && !self.writable_data_layouts.is_empty()
+        {
+            self.writable_data_layouts.clear();
             changed = true;
         }
         changed

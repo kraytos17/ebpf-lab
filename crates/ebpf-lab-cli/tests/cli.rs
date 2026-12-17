@@ -787,6 +787,23 @@ fn verify_and_run_btf_typed_map() {
 }
 
 #[test]
+fn verify_and_run_btf_typed_data() {
+    // `.BTF`-typed globals in `.rodata` and `.data`: the in-member
+    // entry verifies, the cross-member word load rejects with the
+    // data-specific variant, and the runtime value roundtrips.
+    let out = run_ok(&["inspect", &fixture("btf_typed_data.o").to_string_lossy()]);
+    assert!(out.contains("reloc"), "out: {out}");
+    assert!(out.contains(".rodata"), "out: {out}");
+    assert!(out.contains(".data"), "out: {out}");
+    let out =
+        run_ok(&["verify", "--packet-len", "54", &fixture("btf_typed_data.o").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    assert!(out.contains("crosses a member boundary"), "out: {out}");
+    let out = run_ok(&["run", &fixture("btf_typed_data.o").to_string_lossy()]);
+    assert!(out.contains("exit: 90"), "out: {out}");
+}
+
+#[test]
 fn run_btf_typed_map_null_lookup() {
     // Empty map: lookup misses, both entries exit 0 without faulting.
     let out = run_ok(&[

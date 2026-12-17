@@ -52,6 +52,8 @@ fn prepared(
         packet_len,
         data_len: None,
         writable_data_len: None,
+        rodata_layouts: Vec::new(),
+        writable_data_layouts: Vec::new(),
         max_loop_steps: None,
         call_sites: Vec::new(),
         func_entries: Vec::new(),

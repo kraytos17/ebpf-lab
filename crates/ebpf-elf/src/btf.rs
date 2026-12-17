@@ -178,6 +178,7 @@ impl Btf {
         if !matches!(def.kind, BtfKind::Struct | BtfKind::Union) {
             return None;
         }
+
         let mut value = None;
         for index in 0..usize::from(def.vlen) {
             let member = self.member(def, index).ok()?;
@@ -186,15 +187,27 @@ impl Btf {
                 break;
             }
         }
+
         let pointed = self.resolve_type(value?).ok()?;
         let target = match pointed.kind {
             BtfKind::Ptr => self.resolve_type(pointed.size_or_type).ok()?,
             _ => pointed,
         };
+        self.value_layout(target.id)
+    }
+
+    /// Byte geometry of one value type and its members.
+    ///
+    /// Scalars and arrays get their size with no members (whole-value
+    /// bounds); struct and union members must be byte-granular. Returns
+    /// `None` for unresolved, bitfield, or non-byte-aligned shapes.
+    fn value_layout(&self, type_id: u32) -> Option<ebpf_isa::BtfValueLayout> {
+        let target = self.resolve_type(type_id).ok()?;
         let size = usize::try_from(self.type_size(target)?).ok()?;
         if !matches!(target.kind, BtfKind::Struct | BtfKind::Union) {
             return Some(ebpf_isa::BtfValueLayout { size, members: Vec::new() });
         }
+
         let mut members = Vec::with_capacity(usize::from(target.vlen));
         for index in 0..usize::from(target.vlen) {
             let member = self.member(target, index).ok()?;
@@ -204,19 +217,65 @@ impl Btf {
             if target.kind_flag && member.offset_bits >> 24 != 0 {
                 return None;
             }
+
             let offset = member.offset_bits & 0x00FF_FFFF;
             if offset % 8 != 0 {
                 return None;
             }
+
             let ty = self.resolve_type(member.type_id).ok()?;
             let member_size = usize::try_from(self.type_size(ty)?).ok()?;
             if member_size == 0 {
                 return None;
             }
+
             let offset = usize::try_from(offset / 8).ok()?;
             members.push(ebpf_isa::BtfMemberLayout { offset, size: member_size });
         }
         Some(ebpf_isa::BtfValueLayout { size, members })
+    }
+
+    /// Layout of a typed global staged at the start of a data section.
+    ///
+    /// Searches the matching `DataSec` (exact ELF name, then its base
+    /// name) for a named `VAR` at offset zero whose declared size fits
+    /// the section. Returns `None` when no such variable resolves —
+    /// length-only bounds remain in force for that section.
+    #[must_use]
+    pub fn data_section_layout(
+        &self,
+        section_name: &str,
+        section_size: usize,
+    ) -> Option<ebpf_isa::BtfValueLayout> {
+        let base = section_name[1..].find('.').map_or(section_name, |i| &section_name[..=i]);
+        let datasec = self.types.iter().find(|ty| {
+            ty.kind == BtfKind::DataSec && (ty.name == section_name || ty.name == base)
+        })?;
+
+        let mut start = 0;
+        for _ in 0..usize::from(datasec.vlen) {
+            let type_id = read_u32(self.byte_order, &datasec.payload, start).ok()?;
+            let offset = read_u32(self.byte_order, &datasec.payload, start + 4).ok()?;
+            let size = read_u32(self.byte_order, &datasec.payload, start + 8).ok()?;
+            start += 12;
+            if offset != 0 {
+                continue;
+            }
+
+            let size = usize::try_from(size).ok()?;
+            if size > section_size {
+                continue;
+            }
+
+            let var = self.type_by_id(type_id)?;
+            if var.kind != BtfKind::Var || var.name.is_empty() {
+                continue;
+            }
+
+            let layout = self.value_layout(var.size_or_type)?;
+            return (layout.size == size && layout.size <= section_size).then_some(layout);
+        }
+        None
     }
 
     /// The `VAR` record a `.maps` data section declares under `name`.
@@ -1202,5 +1261,27 @@ mod tests {
     fn rejects_mismatched_empty_string_table_range() {
         let bytes = section(&[], &[], false, 0);
         assert_eq!(parse_btf_section(&bytes), Err(BtfError::InvalidString { offset: 0 }));
+    }
+
+    /// The committed typed-data fixture resolves both staged sections.
+    #[test]
+    fn data_section_layout_matches_committed_fixture() {
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout};
+        use object::{Object as _, ObjectSection as _};
+        let bytes = include_bytes!("../../../tests/fixtures/btf_typed_data.o");
+        let obj = object::File::parse(&bytes[..]).unwrap();
+        let section = obj.section_by_name(".BTF").unwrap();
+        let parsed = parse_btf_section(section.data().unwrap()).unwrap();
+        let expected = Some(BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 2 },
+                BtfMemberLayout { offset: 2, size: 2 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        });
+        assert_eq!(parsed.data_section_layout(".rodata", 8), expected);
+        assert_eq!(parsed.data_section_layout(".data", 8), expected);
+        assert_eq!(parsed.data_section_layout(".data", 4), None);
     }
 }

@@ -484,6 +484,40 @@ fn stage_writable_data(prog: &ebpf_elf::ElfProgram) -> Vec<u8> {
     out
 }
 
+/// Collect BTF layouts for the staged data sections of one program.
+///
+/// Returns empty vectors for flat binaries and objects without BTF:
+/// those keep length-only data bounds. Section order mirrors
+/// [`data_table`]; offsets are region-relative, like `DataPtr` offsets.
+fn staged_data_layouts(
+    path: &Path,
+    prog: &ebpf_elf::ElfProgram,
+) -> anyhow::Result<(Vec<ebpf_verifier::DataLayout>, Vec<ebpf_verifier::DataLayout>)> {
+    let empty = (Vec::new(), Vec::new());
+    let bytes =
+        fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
+    let has_btf = ebpf_elf::btf_sections(&bytes)
+        .is_ok_and(|sections| sections.iter().any(|section| section.name == ".BTF"));
+    if !has_btf {
+        return Ok(empty);
+    }
+
+    let btf = ebpf_elf::parse_btf(&bytes)
+        .with_context(|| format!("parsing local BTF from `{}`", path.display()))?;
+    let collect = |sections: &[ebpf_elf::DataSection], base: i64| {
+        let mut base = usize::try_from(base).unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        for section in sections {
+            if let Some(layout) = btf.data_section_layout(&section.name, section.bytes.len()) {
+                out.push(ebpf_verifier::DataLayout { offset: base, layout });
+            }
+            base = base.saturating_add(section.bytes.len());
+        }
+        out
+    };
+    Ok((collect(&prog.data_sections, 0), collect(&prog.writable_data_sections, 0)))
+}
+
 /// Print a header (name, type, instruction count, relocations) followed by
 /// the program's disassembly.
 fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
@@ -592,6 +626,8 @@ fn cmd_verify(
         packet_len,
         data_len: None,
         writable_data_len: None,
+        rodata_layouts: Vec::new(),
+        writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
         func_entries: Vec::new(),
@@ -601,6 +637,7 @@ fn cmd_verify(
         // metadata, not the flags); empty means unstaged (`None`).
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
+        let (rodata_layouts, writable_data_layouts) = staged_data_layouts(path, &prog.meta)?;
         let call_sites = match merge_call_sites(prog, link.call_sites) {
             Ok(sites) => sites,
             Err(e) => {
@@ -611,6 +648,8 @@ fn cmd_verify(
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
+            rodata_layouts,
+            writable_data_layouts,
             call_sites,
             func_entries: prog.func_entries.clone(),
             ..base_config.clone()
@@ -735,6 +774,7 @@ fn cmd_run(path: &Path, trace: bool, link: LinkOptions<'_>) -> anyhow::Result<()
 /// prints `rejected: …` and skips execution. Verified programs stage the
 /// packet and step manually rather than calling `run`, so `--trace` can
 /// annotate packet loads with decoded header fields.
+#[allow(clippy::too_many_lines)]
 fn cmd_xdp(
     path: &Path,
     packet_path: &Path,
@@ -754,6 +794,8 @@ fn cmd_xdp(
         packet_len: Some(packet.len()),
         data_len: None,
         writable_data_len: None,
+        rodata_layouts: Vec::new(),
+        writable_data_layouts: Vec::new(),
         max_loop_steps: Some(max_loop_steps),
         call_sites: Vec::new(),
         func_entries: Vec::new(),
@@ -771,6 +813,7 @@ fn cmd_xdp(
     for prog in programs {
         let staged = stage_data(&prog.meta);
         let writable = stage_writable_data(&prog.meta);
+        let (rodata_layouts, writable_data_layouts) = staged_data_layouts(path, &prog.meta)?;
         let call_sites = match merge_call_sites(&prog, link.call_sites) {
             Ok(sites) => sites,
             Err(e) => {
@@ -781,6 +824,8 @@ fn cmd_xdp(
         let config = ebpf_verifier::VerifyConfig {
             data_len: (!staged.is_empty()).then_some(staged.len()),
             writable_data_len: (!writable.is_empty()).then_some(writable.len()),
+            rodata_layouts,
+            writable_data_layouts,
             call_sites: call_sites.clone(),
             func_entries: prog.func_entries.clone(),
             ..config.clone()

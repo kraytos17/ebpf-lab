@@ -29,8 +29,15 @@ while IFS= read -r line; do
             ;;
         *.o)
             [ -f "tests/fixtures/$name" ] || { fail "row without file: $name"; continue; }
-            want=$(echo "$cell" | grep -oE '\([0-9]+insns\)' | grep -oE '[0-9]+' || true)
-            have=$("$BIN" inspect "tests/fixtures/$name" | grep -oE 'Instructions: [0-9]+' | grep -oE '[0-9]+')
+            if echo "$cell" | grep -qE '[0-9]+insns/[0-9]+insns'; then
+                # Multi-entry objects with different instruction counts:
+                # compare the sorted count lists, not a single value.
+                want=$(echo "$cell" | grep -oE '[0-9]+insns' | grep -oE '[0-9]+' | sort -n | paste -sd, -)
+                have=$("$BIN" inspect "tests/fixtures/$name" | grep -oE 'Instructions: [0-9]+' | grep -oE '[0-9]+' | sort -n | paste -sd, -)
+            else
+                want=$(echo "$cell" | grep -oE '\([0-9]+insns\)' | grep -oE '[0-9]+' || true)
+                have=$("$BIN" inspect "tests/fixtures/$name" | grep -oE 'Instructions: [0-9]+' | grep -oE '[0-9]+')
+            fi
             [ "$want" = "$have" ] || fail "$name: table insns $want != inspect insns $have"
             ;;
         *.pkt)

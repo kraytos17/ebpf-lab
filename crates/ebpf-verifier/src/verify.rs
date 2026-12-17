@@ -30,7 +30,7 @@ use petgraph::visit::EdgeRef;
 use std::collections::VecDeque;
 
 use crate::refine::refine;
-use crate::state::{Range, RegType, STACK_BYTES, VerifierState};
+use crate::state::{DataLayout, Range, RegType, STACK_BYTES, VerifierState};
 use crate::trace::{TraceEntry, format_reg, format_stack};
 use crate::{VerifiedProgram, VerifyError};
 
@@ -64,6 +64,13 @@ pub struct VerifyConfig {
     /// staged: writable loads and stores reject the same way). Set from
     /// the object file's writable sections at link time.
     pub writable_data_len: Option<usize>,
+    /// BTF layouts of typed globals in the staged read-only image.
+    /// Loads through their offsets get member-precise bounds; sections
+    /// without a layout keep length-only checks.
+    pub rodata_layouts: Vec<DataLayout>,
+    /// BTF layouts of typed globals in the staged writable image.
+    /// Same discipline as [`Self::rodata_layouts`].
+    pub writable_data_layouts: Vec<DataLayout>,
     /// Step budget for iteration-bound enforcement (`None` = provability
     /// only: loops need a proven trip count, but no numeric cap applies).
     /// The CLI passes its run budget here so acceptance implies termination
@@ -86,6 +93,8 @@ impl Default for VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: None,
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -117,6 +126,8 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: None,
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -132,6 +143,8 @@ impl VerifyConfig {
             packet_len: Some(packet_len),
             data_len: None,
             writable_data_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: None,
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -147,6 +160,8 @@ impl VerifyConfig {
             packet_len: None,
             data_len: Some(data_len),
             writable_data_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: None,
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -163,6 +178,8 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: Some(writable_data_len),
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: None,
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -178,6 +195,8 @@ impl VerifyConfig {
             packet_len: None,
             data_len: None,
             writable_data_len: None,
+            rodata_layouts: Vec::new(),
+            writable_data_layouts: Vec::new(),
             max_loop_steps: Some(max_loop_steps),
             call_sites: Vec::new(),
             func_entries: Vec::new(),
@@ -1456,6 +1475,8 @@ fn verify_from(
 
     entry_state.data_len = config.data_len;
     entry_state.writable_data_len = config.writable_data_len;
+    entry_state.rodata_layouts.clone_from(&config.rodata_layouts);
+    entry_state.writable_data_layouts.clone_from(&config.writable_data_layouts);
     states[entry] = Some(entry_state);
     // First-visit register snapshots for iteration-bound inference (see
     // `bound.rs`): the registers on a loop header's first arrival are
@@ -1700,6 +1721,8 @@ fn verify_subprogram_call(
     entry.packet_len = caller.packet_len;
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
+    entry.rodata_layouts.clone_from(&caller.rodata_layouts);
+    entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     for (reg, ty) in caller.regs.iter().enumerate().take(6).skip(1) {
         entry.regs[reg] = ty.clone();
     }
@@ -1830,6 +1853,7 @@ fn verify_loop_call(
         caller.regs[0] = RegType::Scalar(Range::exact(0));
         return Ok(());
     }
+
     let mut entry = VerifierState::initial_with_maps(caller.maps.to_vec());
     // Same frame: the callback reads caller spills through ctx, so it
     // starts from the caller's initialization (stores only set bits,
@@ -1838,6 +1862,8 @@ fn verify_loop_call(
     entry.packet_len = caller.packet_len;
     entry.data_len = caller.data_len;
     entry.writable_data_len = caller.writable_data_len;
+    entry.rodata_layouts.clone_from(&caller.rodata_layouts);
+    entry.writable_data_layouts.clone_from(&caller.writable_data_layouts);
     entry.regs[1] = RegType::Scalar(Range::Interval { lo: 0, hi });
     entry.regs[2] = caller.regs[3].clone();
     for reg in [3, 4, 5, 0] {
@@ -2411,7 +2437,7 @@ fn check_atomic_add(
         let start = base_off + Range::exact(i64::from(offset));
         check_map_value_bounds(state, fd, start, size, pc)?;
     } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
-        check_data_bounds(state, base_off, offset, size, pc, state.writable_data_len)?;
+        check_data_bounds(state, base_off, offset, size, pc, state.writable_data_len, &[])?;
     } else if matches!(
         state.regs[base.index()],
         RegType::XdpMdPtr | RegType::PacketPtr { .. } | RegType::DataPtr { .. }
@@ -2518,12 +2544,28 @@ fn check_and_transfer(
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
             } else if let RegType::DataPtr { offset: base_off } = state.regs[base.index()] {
-                check_data_bounds(state, base_off, *offset, *size, pc, state.data_len)?;
+                check_data_bounds(
+                    state,
+                    base_off,
+                    *offset,
+                    *size,
+                    pc,
+                    state.data_len,
+                    &state.rodata_layouts,
+                )?;
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
             } else if let RegType::MutDataPtr { offset: base_off } = state.regs[base.index()] {
-                check_data_bounds(state, base_off, *offset, *size, pc, state.writable_data_len)?;
+                check_data_bounds(
+                    state,
+                    base_off,
+                    *offset,
+                    *size,
+                    pc,
+                    state.writable_data_len,
+                    &state.writable_data_layouts,
+                )?;
                 if !dst.is_frame_ptr() {
                     state.regs[dst.index()] = RegType::Scalar(Range::Top);
                 }
@@ -2560,7 +2602,17 @@ fn check_and_transfer(
                 // Staged writable data accepts in-bounds stores (bounds
                 // before alignment, same priority as the VM); the image
                 // stays fully initialized, so no init marking is needed.
-                check_data_bounds(state, base_off, *offset, *size, pc, state.writable_data_len)?;
+                // Stores intentionally keep length-only bounds: the BTF
+                // refinement applies to loads, matching the map rule.
+                check_data_bounds(
+                    state,
+                    base_off,
+                    *offset,
+                    *size,
+                    pc,
+                    state.writable_data_len,
+                    &[],
+                )?;
             } else if matches!(
                 state.regs[base.index()],
                 RegType::XdpMdPtr | RegType::PacketPtr { .. } | RegType::DataPtr { .. }
@@ -3049,12 +3101,15 @@ fn store_readonly_error(
     }
 }
 
-/// Check a staged-data load against the staged length.
+/// Check a staged-data access against the staged length and, for loads
+/// with a typed global's layout, its BTF members.
 ///
-/// Bounds before alignment mirrors the VM (`rodata_load`). `Bottom`
-/// offsets (dead branches) pass without checking. Alignment is
-/// conservative like [`check_packet_bounds`]: multi-byte accesses
-/// require an exact aligned offset.
+/// Bounds before member containment before alignment mirrors the map
+/// rule and the VM (`rodata_load`). `Bottom` offsets (dead branches)
+/// pass without checking. Alignment is conservative like
+/// [`check_packet_bounds`]: multi-byte accesses require an exact
+/// aligned offset. Pass `layouts: &[]` for stores and atomic writes,
+/// which keep length+alignment only.
 fn check_data_bounds(
     _state: &VerifierState,
     base_off: Range,
@@ -3062,6 +3117,7 @@ fn check_data_bounds(
     size: MemSize,
     pc: usize,
     len: Option<usize>,
+    layouts: &[DataLayout],
 ) -> Result<(), VerifyError> {
     let Some(len) = len else {
         return Err(VerifyError::NoDataContext { pc });
@@ -3093,6 +3149,37 @@ fn check_data_bounds(
     let len_i64 = i64::try_from(len).map_err(|_| out_of_bounds())?;
     if start_lo < 0 || end_hi > len_i64 {
         return Err(out_of_bounds());
+    }
+    // A staged layout covers one typed global. Its span is relative to
+    // the concatenated image, so translate to the global's coordinates
+    // before applying the same containment rule map values use. A
+    // whole-layout access (the `memset` shape) stays legal, and a
+    // layout with no byte-granular members keeps length-only bounds.
+    if let Some(entry) = layouts.iter().find(|entry| {
+        let base = i64::try_from(entry.offset).unwrap_or(i64::MAX);
+        let end =
+            i64::try_from(entry.layout.size).map_or(i64::MAX, |size| base.saturating_add(size));
+        base <= start_lo && end_hi <= end
+    }) && !entry.layout.members.is_empty()
+    {
+        let base = i64::try_from(entry.offset).unwrap_or(i64::MAX);
+        let rel_lo = start_lo.saturating_sub(base);
+        let rel_end = end_hi.saturating_sub(base);
+        let whole = rel_lo == 0 && rel_end == i64::try_from(entry.layout.size).unwrap_or(0);
+        if !whole
+            && !entry.layout.members.iter().any(|member| {
+                let from = i64::try_from(member.offset).unwrap_or(i64::MAX);
+                let to = from.saturating_add(i64::try_from(member.size).unwrap_or(i64::MAX));
+                from <= rel_lo && rel_end <= to
+            })
+        {
+            return Err(VerifyError::DataMemberOutOfBounds {
+                pc,
+                offset: i32::try_from(start_lo).unwrap_or(i32::MAX),
+                size: size.bytes(),
+                data_len: len,
+            });
+        }
     }
     if width > 1
         && (start_lo != start_hi
@@ -3686,6 +3773,57 @@ mod tests {
             super::check_and_transfer(0, &load, &mut state, helpers).unwrap_err(),
             VerifyError::NoDataContext { pc: 0 }
         );
+    }
+
+    /// Staged data layouts refine loads, never stores or atomic writes.
+    #[test]
+    fn btf_data_member_bounds() {
+        use crate::state::DataLayout;
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Operand, Reg};
+
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 2 },
+                BtfMemberLayout { offset: 2, size: 2 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut state = VerifierState::initial();
+        state.data_len = Some(8);
+        state.rodata_layouts = vec![DataLayout { offset: 0, layout: layout.clone() }];
+        state.regs[1] = RegType::DataPtr { offset: Range::exact(0) };
+        let load = |offset| Insn::Load { size: MemSize::W, dst: Reg(2), base: Reg(1), offset };
+        // A word at offset 0 spans the two u16 members: rejected before
+        // alignment, with the new data-specific variant.
+        assert_eq!(
+            super::check_and_transfer(0, &load(0), &mut state, helpers).unwrap_err(),
+            VerifyError::DataMemberOutOfBounds { pc: 0, offset: 0, size: 4, data_len: 8 }
+        );
+        // `big` at offset 4 fits one member; a whole-layout load keeps
+        // the `memset` exemption even though it spans members.
+        super::check_and_transfer(0, &load(4), &mut state, helpers).unwrap();
+        let whole = Insn::Load { size: MemSize::Dw, dst: Reg(2), base: Reg(1), offset: 0 };
+        super::check_and_transfer(0, &whole, &mut state, helpers).unwrap();
+        // Without a staged layout the old length-only verdict returns:
+        // the offset-2 word fails at alignment, not at the member rule.
+        let mut plain = VerifierState::initial();
+        plain.data_len = Some(8);
+        plain.regs[1] = RegType::DataPtr { offset: Range::exact(0) };
+        assert!(matches!(
+            super::check_and_transfer(0, &load(2), &mut plain, helpers).unwrap_err(),
+            VerifyError::MisalignedAccess { .. }
+        ));
+        // The same cross-member shape stays legal for a writable store:
+        // the refinement is load-only.
+        let mut writable = VerifierState::initial();
+        writable.writable_data_len = Some(8);
+        writable.writable_data_layouts = vec![DataLayout { offset: 0, layout }];
+        writable.regs[1] = RegType::MutDataPtr { offset: Range::exact(0) };
+        let store = Insn::Store { size: MemSize::W, base: Reg(1), offset: 0, src: Operand::Imm(0) };
+        super::check_and_transfer(0, &store, &mut writable, helpers).unwrap();
     }
 
     #[test]
