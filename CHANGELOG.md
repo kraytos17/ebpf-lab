@@ -5,8 +5,46 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-17
+
 ### Added
 
+- `ebpf-isa`: `Insn::Xchg` and `Insn::Cmpxchg` decode, encode, and
+  disassemble non-add `BPF_ATOMIC` modes; unsupported atomic forms
+  still fail with `DecodeError::UnsupportedAtomic`.
+- `ebpf-vm`: execute `Xchg`/`Cmpxchg` as read-modify-write with the old
+  value returned in `r0` and the compare input restored for `Cmpxchg`.
+- `ebpf-verifier`: `Xchg`/`Cmpxchg` transfers mirror the atomic region
+  discipline with the result clobbered into `r0`.
+- `ebpf-ssa`: lower `SsaInsn::Xchg`/`SsaInsn::Cmpxchg` through DCE roots,
+  uses, and allocation with `Cmpxchg` treated as an `r0` clobber.
+- `ebpf-vm`: helpers `bpf_redirect_map` (51), `bpf_redirect_neigh`
+  (152), `bpf_xdp_adjust_tail` (65), and `bpf_xdp_adjust_meta` (54),
+  plus deterministic `bpf_get_current_pid_tgid` (14) and
+  `bpf_get_current_uid_gid` (15).
+- `ebpf-verifier`: `RedirectMap`, `RedirectNeigh`, `XdpAdjustTail`,
+  `XdpAdjustMeta`, and process-identity signatures with the new
+  `InvalidRedirectMap`, `InvalidRedirectNeigh`, and `MetaPtr` bounds
+  rejections.
+- `ebpf-elf`: `parse_btf_ext` decodes `func_info` and `line_info`
+  records against local BTF.
+- CLI: `inspect` prints decoded BTF function and source-line records.
+- `ebpf-elf`: resolve `bpf_rdonly_cast` kfunc calls and
+  `BPF_PSEUDO_MAP_VALUE` loads to staged read-only snapshots.
+- `ebpf-verifier`: `MapValuePtr` and BTF member bounds for staged
+  map-value snapshots, rejecting stores and cross-member loads.
+- `ebpf-verifier`: BTF-driven member bounds for staged data with the
+  new `DataMemberOutOfBounds` rejection.
+- CLI: fixtures `redirect_map.o`, `maps_redirect.json`,
+  `redirect_neigh.o`, `adjust_tail.bin`, `adjust_meta.bin`,
+  `pkt_var_offset.bin`, `map_ranged_value_access.bin`,
+  `map_stride_value_access.bin`, `map_cmp_reg_index.bin`,
+  `map_pkt_key_access.bin`, `jmp32_clean_index.bin`,
+  `identity_pid_tgid.bin`, `identity_uid_gid.bin`,
+  `atomic_xchg_cmpxchg.bin`, `btf_typed_data.o`,
+  `kfunc_rdonly_cast.o`, `map_value_direct.o`, `maps_kfunc.json`,
+  and `btf_id_global.o` with disasm, verify, run, xdp, or CLI error
+  pins as appropriate.
 - `ebpf-elf`: BTF `VAR` lookup APIs (`var_by_name`, `var_type_size`,
   `var_offset`, `var_name_in_section`) and `R_BPF_64_64` classification
   of `BPF_PSEUDO_BTF_ID` loads, resolved against a target BTF's types.
@@ -24,11 +62,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `ebpf-elf`: `resolve_all_relocs` now takes a target BTF and returns
   BTF-ID call sites alongside map, data, kfunc, and subprogram relocs.
+- `ebpf-verifier`: `MapPtr` carries an `offset: Range` that joins and
+  widens by fd; bounds, alignment, and BTF checks use the combined
+  span, and non-stack packet/data/scratch keys verify.
+- `ebpf-verifier`: pointer arithmetic accepts interval deltas for
+  `PacketPtr`, `DataPtr`, and `MutDataPtr`, and register-register
+  comparisons refine scalar edge intervals.
+- `ebpf-verifier`: `Range::mul` computes corner products with overflow
+  to `Top`, and `trunc32` keeps full-range spans bounded.
+- `ebpf-verifier`: `JMP32` branch refinement threads `Width` so
+  dirty high bits degrade to `Top` and clean ranges narrow against
+  the low 32-bit constant.
 
 ### Fixed
 
 - `ebpf-verifier`: clip typed-global pointer offsets at zero before
   bounds checks so low-range pointers cannot wrap into negative offsets.
+- `ebpf-verifier`: bitwise `And`/`Or` widen to `Top` on overlapping
+  intervals instead of under-approximating with endpoint min/max.
+- `ebpf-verifier`: `widen_assign` widens same-fd `MapPtr` offsets,
+  ending the non-terminating worklist fixpoint on loop-carried map
+  pointers.
+- `ebpf-ssa`: `Cmpxchg` clobbers `r0`, so live sources are no longer
+  homed to a stale compare value.
 
 - `ebpf-verifier`/`ebpf-vm`: `bpf_redirect_map` (func 51) with the new
   `InvalidRedirectMap` rejection (non-devmap fd, non-scalar index/flags;
@@ -897,3 +953,4 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 [0.11.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.11.0
 [0.12.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.12.0
 [0.13.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v0.13.0
+[1.0.0]: https://github.com/kraytos17/ebpf-lab/releases/tag/v1.0.0

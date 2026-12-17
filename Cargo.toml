@@ -17,19 +17,19 @@ edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/kraytos17/ebpf-lab"
-version = "0.13.0"
+version = "1.0.0"
 
 [workspace.dependencies]
 # Dependency policy: every third-party version lives here exactly once and
 # crates inherit via `dep.workspace = true`. Bump with
 # `cargo update -p <pkg>` so Cargo.lock records the change for review.
-ebpf-isa = { version = "0.13.0", path = "crates/ebpf-isa" }
-ebpf-elf = { version = "0.13.0", path = "crates/ebpf-elf" }
-ebpf-disasm = { version = "0.13.0", path = "crates/ebpf-disasm" }
-ebpf-cfg = { version = "0.13.0", path = "crates/ebpf-cfg" }
-ebpf-vm = { version = "0.13.0", path = "crates/ebpf-vm" }
-ebpf-verifier = { version = "0.13.0", path = "crates/ebpf-verifier" }
-ebpf-ssa = { version = "0.13.0", path = "crates/ebpf-ssa" }
+ebpf-isa = { version = "1.0.0", path = "crates/ebpf-isa" }
+ebpf-elf = { version = "1.0.0", path = "crates/ebpf-elf" }
+ebpf-disasm = { version = "1.0.0", path = "crates/ebpf-disasm" }
+ebpf-cfg = { version = "1.0.0", path = "crates/ebpf-cfg" }
+ebpf-vm = { version = "1.0.0", path = "crates/ebpf-vm" }
+ebpf-verifier = { version = "1.0.0", path = "crates/ebpf-verifier" }
+ebpf-ssa = { version = "1.0.0", path = "crates/ebpf-ssa" }
 
 object = { version = "0.40.0", default-features = false, features = [
   "read",

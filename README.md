@@ -12,7 +12,7 @@ An eBPF laboratory in Rust: inspect, verify, execute, and optimize eBPF programs
 Implements the **decode → disassemble → CFG → VM → verify → optimize** pipeline:
 a memory model (uninitialized-stack detection, alignment enforcement, packet,
 map, and read-only/writable data regions), an XDP packet simulator (`xdp` subcommand,
-`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 52 hand-assembled fixtures plus twenty-one
+`xdp_md` staging, `PacketPtr` bound checks), linked subprogram calls with private frames, and an SSA optimizer (`optimize` subcommand, verified run-equivalence oracle). Backed by 52 hand-assembled fixtures plus twenty-two
 clang-built objects, three libFuzzer harnesses, property-based tests, and golden/snapshot coverage.
 
 ## Quickstart
@@ -271,7 +271,9 @@ for the SSA pipeline end to end.
 - [x] **v0.11** — Real `.o` linking (map-fd reloc resolution, `MapDesc.name`, `inspect` reloc + BTF blocks, 2 clang-built objects) + bounded-loop contract (termination-budget pins, accepted-but-over-budget gap fixtures) + SSA miscompile fixes
 - [x] **v0.12** — Iteration-bound enforcement (proven trip counts, step-budget fit, `UnboundedLoop`/`LoopBudgetExceeded`) + data-section relocs (`.rodata`/`.data` capture, read-only data region, `DataPtr`, 2 clang-built objects) + stride-provenance fix
 - [x] **v0.13** — Linked programs grow up: tail calls, subprogram calls (+ loop composition, SSA optimize), writable `.data`/`.bss`, BTF (parse, CO-RE, member bounds), `bpf_loop`, new helpers (csum diff/replace, redirect, adjust-head), fetch/atomic adds
-- [ ] **v1.0** — Real-world compatibility (BTF, relocs, bounded loops, subprogram calls)
+- [x] **v1.0** — Real-world compatibility: BTF (types, CO-RE, BTF.ext,
+  typed globals), all four relocation shapes, bounded loops,
+  subprogram calls, writable data, helpers, and atomics
 
 ## Contributing
 
