@@ -620,15 +620,62 @@ fn cmd_inspect(path: &Path) -> anyhow::Result<()> {
     // BTF is file-level metadata: one block after all programs. A `.bin`
     // has no ELF wrapper, so anything unparsable means "none", not an
     // error (`load_programs` above already rejected unreadable files).
-    match fs::read(path).ok().and_then(|b| ebpf_elf::btf_sections(&b).ok()) {
-        Some(sections) if !sections.is_empty() => {
+    let btf = fs::read(path).ok().and_then(|bytes| {
+        let sections = ebpf_elf::btf_sections(&bytes).ok()?;
+        (!sections.is_empty()).then_some((bytes, sections))
+    });
+    match btf {
+        Some((bytes, sections)) => {
             for section in &sections {
                 println!("BTF: {} ({} bytes)", section.name, section.size);
             }
+            if sections.iter().any(|section| section.name == ".BTF.ext") {
+                let (functions, lines) = ebpf_elf::parse_btf_ext(&bytes)?;
+                let mut start = 0;
+                while start < functions.len() {
+                    let name = &functions[start].section_name;
+                    let mut end = start;
+                    while end < functions.len() && functions[end].section_name == *name {
+                        end += 1;
+                    }
+                    
+                    println!("BTF.ext func {name}: {}", end - start);
+                    for info in &functions[start..end] {
+                        println!("  {}: type_id {}", info.insn_offset, info.type_id);
+                    }
+                    start = end;
+                }
+                
+                let mut start = 0;
+                while start < lines.len() {
+                    let name = &lines[start].section_name;
+                    let mut end = start;
+                    while end < lines.len() && lines[end].section_name == *name {
+                        end += 1;
+                    }
+                    
+                    println!("BTF.ext line {name}: {}", end - start);
+                    for info in &lines[start..end] {
+                        println!(
+                            "  {}: {}:{}:{}",
+                            info.insn_offset,
+                            source_basename(&info.file_name),
+                            info.line,
+                            info.column
+                        );
+                    }
+                    start = end;
+                }
+            }
         }
-        _ => println!("BTF: none"),
+        None => println!("BTF: none"),
     }
     Ok(())
+}
+
+/// Extract the file name from a BTF line-info source path.
+fn source_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
 /// Print each program's disassembly, with no header.

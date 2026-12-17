@@ -978,9 +978,22 @@ fn inspect_lists_btf_sections() {
 }
 
 #[test]
+fn inspect_lists_btf_func_and_line_info() {
+    let out = run_ok(&["inspect", &fixture("reloc_btf.o").to_string_lossy()]);
+    assert!(out.contains("BTF.ext func xdp: 1"), "out: {out}");
+    assert!(out.contains("  0: type_id 7"), "out: {out}");
+    assert!(out.contains("BTF.ext line xdp: 3"), "out: {out}");
+    assert!(out.contains("  0: prog.c:20:9"), "out: {out}");
+    assert!(out.contains("  32: prog.c:21:17"), "out: {out}");
+    assert!(out.contains("  88: prog.c:25:1"), "out: {out}");
+}
+
+#[test]
 fn inspect_reports_no_btf() {
     let out = run_ok(&["inspect", &fixture("mov_exit.bin").to_string_lossy()]);
     assert!(out.contains("BTF: none"), "out: {out}");
+    assert!(!out.contains("BTF.ext func"), "out: {out}");
+    assert!(!out.contains("BTF.ext line"), "out: {out}");
     let out = run_ok(&["inspect", &fixture("reloc_map_lookup.o").to_string_lossy()]);
     assert!(out.contains("BTF: none"), "out: {out}");
 }

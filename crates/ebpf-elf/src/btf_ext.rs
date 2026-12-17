@@ -2,16 +2,21 @@ use crate::btf::{ByteOrder, read_u32, section_range};
 use crate::{Btf, BtfError, BtfKind, CoreRelocKind, CoreRelocation};
 use thiserror::Error;
 
-/// Parses a `.BTF.ext` section and returns its core relocation records.
-///
-/// # Errors
-///
-/// Returns [`BtfError`] for malformed extension headers, ranges, record
-/// lengths, section names, access strings, or local type IDs.
-pub fn parse_core_relocations(
-    data: &[u8],
-    local_btf: &Btf,
-) -> Result<Vec<CoreRelocation>, BtfError> {
+/// Validated section ranges from a `.BTF.ext` header.
+#[derive(Debug, Clone, Copy)]
+struct ExtHeader {
+    order: ByteOrder,
+    header_len: usize,
+    func_off: u32,
+    func_len: u32,
+    line_off: u32,
+    line_len: u32,
+    core_off: u32,
+    core_len: u32,
+}
+
+/// Validate a `.BTF.ext` header and all three declared section ranges.
+fn ext_header(data: &[u8], local_btf: &Btf) -> Result<ExtHeader, BtfError> {
     if data.len() < 8 || data.get(2) != Some(&1) || data.get(3) != Some(&0) {
         return Err(BtfError::InvalidHeader);
     }
@@ -30,22 +35,175 @@ pub fn parse_core_relocations(
     {
         return Err(BtfError::InvalidHeader);
     }
-    for (offset, length, name) in [(8, 12, "function info"), (16, 20, "line info")] {
-        let _ = section_range(
-            data,
-            header_len,
-            read_u32(order, data, offset)?,
-            read_u32(order, data, length)?,
-            name,
-        )?;
+
+    let func_off = read_u32(order, data, 8)?;
+    let func_len = read_u32(order, data, 12)?;
+    let line_off = read_u32(order, data, 16)?;
+    let line_len = read_u32(order, data, 20)?;
+    for (offset, length, name) in
+        [(func_off, func_len, "function info"), (line_off, line_len, "line info")]
+    {
+        let _ = section_range(data, header_len, offset, length, name)?;
     }
-    if header_len == 24 {
+    let (core_off, core_len) = if header_len == 24 {
+        (0, 0)
+    } else {
+        let off = read_u32(order, data, 24)?;
+        let len = read_u32(order, data, 28)?;
+        let _ = section_range(data, header_len, off, len, "core relocation")?;
+        (off, len)
+    };
+    Ok(ExtHeader { order, header_len, func_off, func_len, line_off, line_len, core_off, core_len })
+}
+
+/// One function's decoded BTF.ext metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncInfo {
+    /// ELF section holding the function.
+    pub section_name: String,
+    /// Byte offset of the first instruction in that section.
+    pub insn_offset: u32,
+    /// Local BTF type id of the function.
+    pub type_id: u32,
+}
+
+/// One source-line mapping decoded from BTF.ext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineInfo {
+    /// ELF section holding the instruction.
+    pub section_name: String,
+    /// Byte offset of the instruction in that section.
+    pub insn_offset: u32,
+    /// Source file name string from the local BTF string table.
+    pub file_name: String,
+    /// Source line text (trimmed).
+    pub source_line: String,
+    /// One-based source line number.
+    pub line: u32,
+    /// Source column, masked from the wire `line_col` field.
+    pub column: u16,
+}
+
+/// Split one BTF.ext info range into one record slice per group entry.
+fn ext_info_groups(
+    bytes: &[u8],
+    order: ByteOrder,
+    expected_rec_size: usize,
+    local_btf: &Btf,
+    section: &'static str,
+) -> Result<Vec<(String, Vec<u8>)>, BtfError> {
+    if bytes.is_empty() {
         return Ok(Vec::new());
     }
 
-    let core_off = read_u32(order, data, 24)?;
-    let core_len = read_u32(order, data, 28)?;
-    let core = section_range(data, header_len, core_off, core_len, "core relocation")?;
+    let rec_size = usize::try_from(read_u32(order, bytes, 0)?)
+        .map_err(|_| BtfError::InvalidOffset { section })?;
+    if rec_size != expected_rec_size {
+        return Err(BtfError::InvalidOffset { section });
+    }
+
+    let invalid = || BtfError::InvalidOffset { section };
+    let mut cursor = 4;
+    let mut out = Vec::new();
+    while cursor < bytes.len() {
+        let name_off = read_u32(order, bytes, cursor)?;
+        let count = usize::try_from(
+            read_u32(order, bytes, cursor.checked_add(4).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+        )
+        .map_err(|_| invalid())?;
+
+        cursor = cursor.checked_add(8).ok_or_else(invalid)?;
+        if count == 0 {
+            return Err(invalid());
+        }
+
+        let name = local_btf.string_at(name_off)?.to_owned();
+        if name.is_empty() {
+            return Err(invalid());
+        }
+        for _ in 0..count {
+            let end = cursor.checked_add(rec_size).ok_or_else(invalid)?;
+            let record = bytes.get(cursor..end).ok_or_else(invalid)?;
+            out.push((name.clone(), record.to_vec()));
+            cursor = end;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode `.BTF.ext` function and line-info records against local BTF.
+///
+/// # Errors
+///
+/// Returns [`BtfError`] for a malformed extension header, record sizes,
+/// section names, string offsets, or function type ids.
+pub fn parse_btf_ext_info(
+    data: &[u8],
+    local_btf: &Btf,
+) -> Result<(Vec<FuncInfo>, Vec<LineInfo>), BtfError> {
+    let header = ext_header(data, local_btf)?;
+    let func_bytes =
+        section_range(data, header.header_len, header.func_off, header.func_len, "function info")?;
+    let line_bytes =
+        section_range(data, header.header_len, header.line_off, header.line_len, "line info")?;
+
+    let mut functions = Vec::new();
+    for (section_name, record) in
+        ext_info_groups(func_bytes, header.order, 8, local_btf, "function info")?
+    {
+        let insn_offset = read_u32(header.order, &record, 0)?;
+        let type_id = read_u32(header.order, &record, 4)?;
+        if local_btf.type_by_id(type_id).is_none() {
+            return Err(BtfError::InvalidTypeId { type_id: 0, referenced: type_id });
+        }
+        functions.push(FuncInfo { section_name, insn_offset, type_id });
+    }
+
+    let mut lines = Vec::new();
+    for (section_name, record) in
+        ext_info_groups(line_bytes, header.order, 16, local_btf, "line info")?
+    {
+        let insn_offset = read_u32(header.order, &record, 0)?;
+        let file_name = local_btf.string_at(read_u32(header.order, &record, 4)?)?.to_owned();
+        let source_line =
+            local_btf.string_at(read_u32(header.order, &record, 8)?)?.trim().to_owned();
+        if file_name.is_empty() {
+            return Err(BtfError::InvalidOffset { section: "line info" });
+        }
+
+        let line_col = read_u32(header.order, &record, 12)?;
+        lines.push(LineInfo {
+            section_name,
+            insn_offset,
+            file_name,
+            source_line,
+            line: line_col >> 10,
+            column: u16::try_from(line_col & 0x3ff).unwrap_or(0),
+        });
+    }
+    Ok((functions, lines))
+}
+
+/// Parses a `.BTF.ext` section and returns its core relocation records.
+///
+/// # Errors
+///
+/// Returns [`BtfError`] for malformed extension headers, ranges, record
+/// lengths, section names, access strings, or local type IDs.
+pub fn parse_core_relocations(
+    data: &[u8],
+    local_btf: &Btf,
+) -> Result<Vec<CoreRelocation>, BtfError> {
+    let header = ext_header(data, local_btf)?;
+    let order = header.order;
+    let core = section_range(
+        data,
+        header.header_len,
+        header.core_off,
+        header.core_len,
+        "core relocation",
+    )?;
     if core.is_empty() {
         return Ok(Vec::new());
     }
@@ -78,6 +236,7 @@ pub fn parse_core_relocations(
         if end > core.len() {
             return Err(BtfError::InvalidHeader);
         }
+
         let section_name = local_btf.string_at(section_name_off)?.to_owned();
         if section_name.is_empty() {
             return Err(BtfError::InvalidHeader);
@@ -195,6 +354,7 @@ pub fn apply_core_relocations(
     if !relocs.is_empty() && local.byte_order() != target.byte_order() {
         return Err(BtfError::InvalidHeader.into());
     }
+
     let mut patches: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(relocs.len());
     for reloc in relocs {
         let invalid = || CoreRelocError::InvalidInstruction {
@@ -209,6 +369,7 @@ pub fn apply_core_relocations(
         if offset % 8 != 0 {
             return Err(invalid());
         }
+
         let values = resolve_values(local, target, reloc)?;
         let patch = instruction_patch(&programs[section].1, reloc, local.byte_order(), &values)?;
         let end = offset.checked_add(patch.len()).ok_or_else(invalid)?;
@@ -282,6 +443,7 @@ fn type_size(btf: &Btf, id: u32, depth: usize) -> Option<u32> {
     if depth > 32 {
         return None;
     }
+
     let ty = btf.resolve_type(id).ok()?;
     match ty.kind {
         BtfKind::Ptr => Some(8),
@@ -434,6 +596,7 @@ fn find_member(btf: &Btf, id: u32, name: &str, depth: usize) -> Option<(crate::B
     if depth > 32 {
         return None;
     }
+
     let ty = btf.resolve_type(id).ok()?;
     if !matches!(ty.kind, BtfKind::Struct | BtfKind::Union) {
         return None;
@@ -497,6 +660,7 @@ fn field_paths(
                     if !compatible(local, m.type_id, btf, tm.type_id, false, 0) {
                         return None;
                     }
+
                     // Find the bitfield width in the containing aggregate, including anonymous ones.
                     let width = member_bit_size(btf, tf.id, &m.name, 0)?;
                     tf.id = tm.type_id;
@@ -516,6 +680,7 @@ fn field_paths(
                         .checked_mul(u64::from(type_size(local, element, 0)?))?
                         .checked_mul(8)?,
                 )?;
+
                 l.id = element;
                 l.bit_size = 0;
                 l.named = false;
@@ -524,6 +689,7 @@ fn field_paths(
                     if tt.kind != BtfKind::Array {
                         return None;
                     }
+
                     let elem = read_payload_u32(btf, tt, 0).ok()?;
                     let count = read_payload_u32(btf, tt, 8).ok()?;
                     if count != 0 && index >= count {
@@ -537,6 +703,7 @@ fn field_paths(
                             .checked_mul(u64::from(type_size(btf, elem, 0)?))?
                             .checked_mul(8)?,
                     )?;
+
                     tf.id = elem;
                     tf.bit_size = 0;
                     tf.named = false;
@@ -552,6 +719,7 @@ fn member_bit_size(btf: &Btf, id: u32, name: &str, depth: usize) -> Option<u32> 
     if depth > 32 {
         return None;
     }
+
     let ty = btf.resolve_type(id).ok()?;
     if !matches!(ty.kind, BtfKind::Struct | BtfKind::Union) {
         return None;
@@ -591,6 +759,7 @@ fn field_value(btf: &Btf, field: Field, kind: CoreRelocKind) -> Option<(i128, bo
     if !field.named && !matches!(kind, FieldByteOffset | FieldByteSize) {
         return None;
     }
+
     let ty = btf.resolve_type(field.id).ok()?;
     let mut size = type_size(btf, field.id, 0)?;
     let bitfield = field.bit_size != 0;
@@ -600,6 +769,7 @@ fn field_value(btf: &Btf, field: Field, kind: CoreRelocKind) -> Option<(i128, bo
         if !matches!(size, 1 | 2 | 4 | 8) || bits > 64 {
             return None;
         }
+
         offset = offset / u64::from(size) * u64::from(size);
         while field.bit_offset.checked_add(u64::from(bits))?.checked_sub(offset.checked_mul(8)?)?
             > u64::from(size) * 8
@@ -607,6 +777,7 @@ fn field_value(btf: &Btf, field: Field, kind: CoreRelocKind) -> Option<(i128, bo
             if size >= 8 {
                 return None;
             }
+
             size *= 2;
             offset = field.bit_offset / 8 / u64::from(size) * u64::from(size);
         }
@@ -623,6 +794,7 @@ fn field_value(btf: &Btf, field: Field, kind: CoreRelocKind) -> Option<(i128, bo
             if bits > 64 || size > 8 {
                 return None;
             }
+
             let within = field.bit_offset.checked_sub(offset.checked_mul(8)?)?;
             let shift = match btf.byte_order() {
                 ByteOrder::Little => 64_u64.checked_sub(within.checked_add(u64::from(bits))?)?,
@@ -655,6 +827,7 @@ fn resolve_values(
         type_id: reloc.local_type_id,
         referenced: reloc.local_type_id,
     })?;
+
     let invalid = || invalid_access(reloc);
     let mut values = Values { local: 0, target: 0, validate: true, sizes: None };
     match reloc.kind {
@@ -667,11 +840,13 @@ fn resolve_values(
                 TypeSize => i128::from(type_size(local, root.id, 0).ok_or_else(invalid)?),
                 _ => 1,
             };
+
             values.validate = !matches!(reloc.kind, TypeIdLocal | TypeIdTarget);
             if reloc.kind == TypeIdLocal {
                 values.target = values.local;
                 return Ok(values);
             }
+
             let mut found = None;
             for ty in candidates(target, root) {
                 if !compatible(local, root.id, target, ty.id, reloc.kind == TypeMatches, 0) {
@@ -699,6 +874,7 @@ fn resolve_values(
             if reloc.access.is_empty() || !reloc.access.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(invalid());
             }
+
             let index = reloc.access.parse::<usize>().map_err(|_| invalid())?;
             let local_ty = local.resolve_type(root.id)?;
             let local_enum = local.enum_value(local_ty, index).map_err(|_| invalid())?;
@@ -735,6 +911,7 @@ fn resolve_values(
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|()| invalid())?;
+
             let (lf, _) = field_paths(local, None, root.id, &path).ok_or_else(invalid)?;
             let (lv, validate) = field_value(local, lf, reloc.kind).ok_or_else(invalid)?;
             values.local = lv;
@@ -791,6 +968,7 @@ fn instruction_patch(
         offset: reloc.instruction_offset,
         value: values.target,
     };
+
     let start = usize::try_from(reloc.instruction_offset).map_err(|_| invalid())?;
     let end = start.checked_add(8).ok_or_else(invalid)?;
     let mut result = bytes.get(start..end).ok_or_else(invalid)?.to_vec();
@@ -830,6 +1008,7 @@ fn instruction_patch(
             if values.validate && i128::from(read16(&result[2..4])) != values.local {
                 return Err(invalid());
             }
+
             let value = i16::try_from(values.target).map_err(|_| range())?;
             result[2..4].copy_from_slice(&match order {
                 ByteOrder::Little => value.to_le_bytes(),
@@ -878,6 +1057,7 @@ fn instruction_patch(
             let value = u64::try_from(values.target)
                 .or_else(|_| i64::try_from(values.target).map(i64::cast_unsigned))
                 .map_err(|_| range())?;
+
             result.extend_from_slice(&original[8..16]);
             let low = u32::try_from(value & u64::from(u32::MAX)).map_err(|_| range())?;
             let high = u32::try_from(value >> 32).map_err(|_| range())?;
@@ -1398,5 +1578,54 @@ mod tests {
                 assert_eq!(patched_imm(&programs[0].1, big), new, "{kind:?}");
             }
         }
+    }
+
+    /// The committed `-g` fixture carries one function record and three
+    /// source-line records in its `.BTF.ext` section.
+    #[test]
+    fn parses_function_and_line_info_from_reloc_btf() {
+        use object::{Object, ObjectSection};
+
+        let bytes = include_bytes!("../../../tests/fixtures/reloc_btf.o");
+        let obj = object::File::parse(&bytes[..]).unwrap();
+        let local =
+            parse_btf_section(obj.section_by_name(".BTF").unwrap().data().unwrap()).unwrap();
+        let ext = obj.section_by_name(".BTF.ext").unwrap().data().unwrap();
+        let (functions, lines) = parse_btf_ext_info(ext, &local).unwrap();
+
+        assert_eq!(
+            functions,
+            vec![FuncInfo { section_name: "xdp".into(), insn_offset: 0, type_id: 7 }]
+        );
+        let file = "/tmp/opencode/reloc_spike/prog.c";
+        assert_eq!(
+            lines,
+            vec![
+                LineInfo {
+                    section_name: "xdp".into(),
+                    insn_offset: 0,
+                    file_name: file.into(),
+                    source_line: "int key = 0;".into(),
+                    line: 20,
+                    column: 9,
+                },
+                LineInfo {
+                    section_name: "xdp".into(),
+                    insn_offset: 32,
+                    file_name: file.into(),
+                    source_line: "void *val = bpf_map_lookup_elem(&my_map, &key);".into(),
+                    line: 21,
+                    column: 17,
+                },
+                LineInfo {
+                    section_name: "xdp".into(),
+                    insn_offset: 88,
+                    file_name: file.into(),
+                    source_line: "}".into(),
+                    line: 25,
+                    column: 1,
+                },
+            ]
+        );
     }
 }

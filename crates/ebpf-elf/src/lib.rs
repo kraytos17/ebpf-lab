@@ -30,7 +30,10 @@ pub use btf::{
     Btf, BtfEnumValue, BtfError, BtfKind, BtfMember, BtfType, CoreRelocKind, CoreRelocation,
     parse_btf_section,
 };
-pub use btf_ext::{CoreRelocError, parse_core_relocations, resolve_core_relocations};
+pub use btf_ext::{
+    CoreRelocError, FuncInfo, LineInfo, parse_btf_ext_info, parse_core_relocations,
+    resolve_core_relocations,
+};
 
 use object::{Object, ObjectSection, ObjectSymbol};
 use std::fmt;
@@ -1482,6 +1485,9 @@ pub enum ElfError {
     /// The ELF object has no core `.BTF` section.
     #[error("object file has no .BTF section")]
     MissingBtf,
+    /// The ELF object has no `.BTF.ext` debug section.
+    #[error("object file has no .BTF.ext section")]
+    MissingBtfExt,
     /// No eBPF program sections found.
     #[error("no eBPF program sections found in {0}")]
     NoPrograms(String),
@@ -1556,7 +1562,9 @@ impl PartialEq for ElfError {
             ) => a_path == b_path && a_src.kind() == b_src.kind(),
             (Self::Parse(a), Self::Parse(b)) => a.to_string() == b.to_string(),
             (Self::Btf(a), Self::Btf(b)) => a == b,
-            (Self::MissingBtf, Self::MissingBtf) => true,
+            (Self::MissingBtf, Self::MissingBtf) | (Self::MissingBtfExt, Self::MissingBtfExt) => {
+                true
+            }
             (Self::NoPrograms(a), Self::NoPrograms(b)) => a == b,
             (Self::BadRawLength(a), Self::BadRawLength(b)) => a == b,
             (
@@ -1851,6 +1859,31 @@ pub fn parse_btf(data: &[u8]) -> Result<Btf, ElfError> {
 
     let bytes = btf_data.ok_or(ElfError::MissingBtf)?;
     Ok(parse_btf_section(bytes)?)
+}
+
+/// Decode `.BTF.ext` function and line info from an ELF object.
+///
+/// Parses core `.BTF` first because all strings and type ids in the
+/// extension table are local to it. Relocations and data sections are
+/// untouched; this is metadata for tooling such as `inspect`.
+///
+/// # Errors
+///
+/// Returns [`ElfError::Parse`] for an invalid object or section data,
+/// [`ElfError::MissingBtf`] / [`ElfError::MissingBtfExt`] for absent
+/// sections, and [`ElfError::Btf`] for malformed debug records.
+pub fn parse_btf_ext(data: &[u8]) -> Result<(Vec<FuncInfo>, Vec<LineInfo>), ElfError> {
+    let obj = object::File::parse(data)?;
+    let btf_bytes =
+        obj.section_by_name(".BTF").ok_or(ElfError::MissingBtf)?.data().map_err(ElfError::Parse)?;
+    let ext_bytes = obj
+        .section_by_name(".BTF.ext")
+        .ok_or(ElfError::MissingBtfExt)?
+        .data()
+        .map_err(ElfError::Parse)?;
+
+    let local = parse_btf_section(btf_bytes)?;
+    Ok(btf_ext::parse_btf_ext_info(ext_bytes, &local)?)
 }
 
 /// Lists BTF debug sections in an object file's bytes.
