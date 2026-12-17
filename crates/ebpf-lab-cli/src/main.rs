@@ -312,7 +312,28 @@ impl DecodedProgram {
                 .checked_add(i64::from(*offset))
                 .ok_or_else(|| anyhow::anyhow!("map-value offset {offset} overflows"))?;
         }
-        Ok(Self { meta: prog, insns, call_sites, func_entries, kfunc_calls, map_value_relocs })
+        for (pc, id, _, _) in &btf_id_relocs {
+            let Some(ebpf_isa::Insn::LoadImm64 { imm, .. }) = insns.get_mut(*pc) else {
+                anyhow::bail!("BTF-ID relocation pc {pc} is not a wide load");
+            };
+
+            let id = i64::from(*id);
+            let slot = id
+                .checked_mul(i64::try_from(ebpf_vm::memory::TYPED_GLOBAL_STRIDE).unwrap_or(0))
+                .ok_or_else(|| anyhow::anyhow!("BTF id {id} overflows staged address"))?;
+            *imm = ebpf_vm::memory::TYPED_GLOBAL_BASE
+                .checked_add(slot)
+                .ok_or_else(|| anyhow::anyhow!("BTF id {id} overflows staged address"))?;
+        }
+        Ok(Self {
+            meta: prog,
+            insns,
+            call_sites,
+            func_entries,
+            kfunc_calls,
+            map_value_relocs,
+            btf_id_relocs,
+        })
     }
 }
 
@@ -717,6 +738,7 @@ fn stage_typed_globals(
         fs::read(path).with_context(|| format!("reading program file `{}`", path.display()))?;
     let local = ebpf_elf::parse_btf(&bytes)
         .with_context(|| format!("parsing local BTF from `{}`", path.display()))?;
+
     let rodata = stage_data(prog);
     let writable = stage_writable_data(prog);
     let mut out = Vec::new();
@@ -728,6 +750,7 @@ fn stage_typed_globals(
         if local_size != *size {
             anyhow::bail!("typed global `{name}` size {local_size} disagrees with target {size}");
         }
+
         let mut found = None;
         for (sections, staged) in
             [(&prog.data_sections, &rodata), (&prog.writable_data_sections, &writable)]
@@ -753,6 +776,7 @@ fn stage_typed_globals(
                     let layout = local
                         .data_section_layout(&section.name, section.bytes.len())
                         .ok_or_else(|| anyhow::anyhow!("typed global `{name}` has no layout"))?;
+
                     found = Some((bytes.to_vec(), layout));
                     break;
                 }

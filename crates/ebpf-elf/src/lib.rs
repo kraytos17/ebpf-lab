@@ -409,6 +409,7 @@ impl ElfProgram {
                     });
                 }
             }
+
             let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
             if self.bytes.get(first) != Some(&ebpf_isa::opcode::JMP_CALL) {
                 return Err(ElfError::UnsupportedReloc {
@@ -417,6 +418,7 @@ impl ElfProgram {
                     symbol: Some(symbol.to_string()),
                 });
             }
+
             let [a, b, c, d] =
                 i32::try_from(KFUNC_RDONLY_CAST_ID).unwrap_or(i32::MAX).to_le_bytes();
             // Clang emits a plain helper-call source nibble for `__ksym`;
@@ -457,6 +459,7 @@ impl ElfProgram {
                     symbol: None,
                 });
             };
+
             let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
             if first + 2 * ebpf_isa::RawInsn::SIZE > self.bytes.len()
                 || self.bytes.get(first) != Some(&ebpf_isa::opcode::LD_IMM_DW)
@@ -474,6 +477,7 @@ impl ElfProgram {
             })?;
             let offset =
                 i32::from_le_bytes(self.bytes[first + 4..first + 8].try_into().unwrap_or([0; 4]));
+
             self.bytes[first + 4..first + 8].copy_from_slice(&fd.to_le_bytes());
             self.bytes[first + 12..first + 16].copy_from_slice(&offset.to_le_bytes());
             map_value_relocs.push((decoded_pc(&self.bytes, first), *fd, offset));
@@ -507,6 +511,7 @@ impl ElfProgram {
                     symbol: None,
                 });
             };
+
             let first = reloc_slot_offset(reloc.offset, self.bytes.len())?;
             if first + 2 * ebpf_isa::RawInsn::SIZE > self.bytes.len()
                 || self.bytes.get(first) != Some(&ebpf_isa::opcode::LD_IMM_DW)
@@ -540,6 +545,7 @@ impl ElfProgram {
             if var.id > MAX_TYPED_GLOBAL_ID {
                 return Err(ElfError::BtfIdOutOfRange { btf_id: var.id, offset: reloc.offset });
             }
+
             self.bytes[first + 4..first + 8].copy_from_slice(&var.id.to_le_bytes());
             self.bytes[first + 12..first + 16].fill(0);
             btf_id_relocs.push((decoded_pc(&self.bytes, first), var.id, size, var.name.clone()));
@@ -635,7 +641,6 @@ impl ElfProgram {
             };
 
             let is_ldimm = slot_bytes.first().is_some_and(|op| *op == ebpf_isa::opcode::LD_IMM_DW);
-
             let is_map_shape = matches!(reloc.r_type, None | Some(R_BPF_64_64));
             let Some(symbol) = reloc.symbol.as_ref() else {
                 return Err(ElfError::UnsupportedReloc {
@@ -801,7 +806,6 @@ impl ElfProgram {
             // wide immediate already holds the section offset.
             let mut imm = [0u8; 8];
             imm[..4].copy_from_slice(&self.bytes[first + 4..first + 8]);
-
             let addend = i64::from_le_bytes(imm);
             let Some(addr) = base.checked_add(addend) else {
                 return Err(ElfError::RelocOutOfBounds {
@@ -939,6 +943,7 @@ impl ElfProgram {
                 || self.relocations.iter().any(|reloc| {
                     reloc.symbol.as_ref().is_some_and(|symbol| is_text_section(symbol))
                 });
+
             let mut base_of: Vec<(String, usize)> = Vec::new();
             if has_calls {
                 for section in &self.text_sections {
@@ -1055,6 +1060,7 @@ impl ElfProgram {
                             symbol: Some(symbol.clone()),
                         });
                     };
+
                     // The in-place low half holds the section offset
                     // (`st_value` folded by `link_symbol`).
                     let mut imm = [0u8; 8];
@@ -1100,6 +1106,7 @@ impl ElfProgram {
                             len: self.bytes.len(),
                         });
                     };
+
                     let le = target.to_le_bytes();
                     self.bytes[first + 4..first + 8].copy_from_slice(&le[..4]);
                     let high = first + ebpf_isa::RawInsn::SIZE;
@@ -1450,6 +1457,7 @@ const fn decoded_pc(bytes: &[u8], first: usize) -> usize {
         if offset <= first && first < offset.saturating_add(width) {
             return pc;
         }
+
         offset = offset.saturating_add(width);
         pc += 1;
     }
