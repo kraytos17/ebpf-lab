@@ -2445,6 +2445,38 @@ fn check_fetch_add(
     Ok(())
 }
 
+/// Transfer for `Insn::Xchg`: identical to [`check_fetch_add`] (the
+/// exchange stores `src` and clobbers it with the unknown old value;
+/// the same atomic region discipline applies).
+fn check_xchg(
+    state: &mut VerifierState,
+    size: MemSize,
+    base: Reg,
+    offset: i16,
+    src: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    check_fetch_add(state, size, base, offset, src, pc)
+}
+
+/// Transfer for `Insn::Cmpxchg`: `r0` is the compare input (must be
+/// initialized before the region check), the atomic region discipline
+/// applies to `base`/`src`, and `r0` is clobbered with the unknown old
+/// value in both compare paths (`src` is never clobbered).
+fn check_cmpxchg(
+    state: &mut VerifierState,
+    size: MemSize,
+    base: Reg,
+    offset: i16,
+    src: Reg,
+    pc: usize,
+) -> Result<(), VerifyError> {
+    ensure_init(state, Reg(0), pc)?;
+    check_atomic_add(state, size, base, offset, src, pc)?;
+    state.regs[Reg(0).index()] = RegType::Scalar(Range::Top);
+    Ok(())
+}
+
 // Every region arm lives in this dispatch (same bend as `verify_from`).
 #[allow(clippy::too_many_lines)]
 fn check_and_transfer(
@@ -2548,6 +2580,12 @@ fn check_and_transfer(
         }
         Insn::FetchAdd { size, base, offset, src } => {
             check_fetch_add(state, *size, *base, *offset, *src, pc)?;
+        }
+        Insn::Xchg { size, base, offset, src } => {
+            check_xchg(state, *size, *base, *offset, *src, pc)?;
+        }
+        Insn::Cmpxchg { size, base, offset, src } => {
+            check_cmpxchg(state, *size, *base, *offset, *src, pc)?;
         }
         Insn::Jump { op: JumpOp::Always, .. } => {
             // Unconditional: the decoder fills dummy operands that the
@@ -3208,6 +3246,12 @@ fn describe_action(insn: &Insn) -> String {
         }
         Insn::FetchAdd { size, base, offset, src } => {
             format!("{src} = lock *({} *)({base} + {offset}) += {src}", size.mnemonic())
+        }
+        Insn::Xchg { size, base, offset, src } => {
+            format!("{src} = lock xchg *({} *)({base} + {offset}), {src}", size.mnemonic())
+        }
+        Insn::Cmpxchg { size, base, offset, src } => {
+            format!("r0 = lock cmpxchg *({} *)({base} + {offset}), {src}", size.mnemonic())
         }
         Insn::Jump { op, dst, src, offset, .. } => {
             format!("{} {dst}, {src}, +{offset}", op.mnemonic())
@@ -3935,6 +3979,133 @@ mod tests {
             VerifyError::UninitStackRead { .. }
         ));
         assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
+    }
+
+    /// Xchg transfer: the atomic region discipline plus clobbering
+    /// `src` to `Top`; every region rejects with its own variant and a
+    /// fault leaves `src` untouched.
+    #[test]
+    fn xchg_transfer() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Reg};
+
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 4 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let desc = ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: Some(layout),
+        };
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
+        mapped.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let xchg = Insn::Xchg { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
+        super::check_and_transfer(0, &xchg, &mut mapped, helpers).unwrap();
+        assert_eq!(mapped.regs[2], RegType::Scalar(Range::Top));
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let cross = Insn::Xchg { size: MemSize::W, base: Reg(1), offset: 2, src: Reg(2) };
+        assert_eq!(
+            super::check_and_transfer(0, &cross, &mut mapped, helpers).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
+        let mut packet = VerifierState::initial_xdp(Some(64), Vec::new());
+        packet.regs[1] = RegType::XdpMdPtr;
+        packet.regs[2] = RegType::Scalar(Range::exact(1));
+        let pkt = Insn::Xchg { size: MemSize::W, base: Reg(1), offset: 0, src: Reg(2) };
+        assert_eq!(
+            super::check_and_transfer(0, &pkt, &mut packet, helpers).unwrap_err(),
+            VerifyError::PacketOutOfBounds { pc: 0, offset: 0, size: 4, packet_len: 64 }
+        );
+        let mut stack = VerifierState::initial();
+        stack.regs[1] = RegType::Scalar(Range::exact(1));
+        let stack_xchg = Insn::Xchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
+        assert!(matches!(
+            super::check_and_transfer(0, &stack_xchg, &mut stack, helpers).unwrap_err(),
+            VerifyError::UninitStackRead { .. }
+        ));
+        assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
+        stack.mark_stack_range(504, 511);
+        super::check_and_transfer(0, &stack_xchg, &mut stack, helpers).unwrap();
+        assert_eq!(stack.regs[1], RegType::Scalar(Range::Top));
+        let mut fp = VerifierState::initial();
+        fp.mark_stack_range(504, 511);
+        let fp_xchg = Insn::Xchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(10) };
+        super::check_and_transfer(0, &fp_xchg, &mut fp, helpers).unwrap();
+        assert_eq!(fp.regs[10], RegType::StackPtr { offset: 0 });
+    }
+
+    /// Cmpxchg transfer: `r0` must be initialized before the region
+    /// check; on success `r0` becomes `Top` while `src` stays intact.
+    #[test]
+    fn cmpxchg_transfer() {
+        use ebpf_isa::insn::Insn;
+        use ebpf_isa::{BtfMemberLayout, BtfValueLayout, MemSize, Reg};
+
+        let helpers = super::HelperSignatureRegistry::built_in();
+        let mut stack = VerifierState::initial();
+        stack.regs[1] = RegType::Scalar(Range::exact(1));
+        stack.regs[0] = RegType::Scalar(Range::exact(5));
+        stack.mark_stack_range(504, 511);
+        let cmp = Insn::Cmpxchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(1) };
+        super::check_and_transfer(0, &cmp, &mut stack, helpers).unwrap();
+        assert_eq!(stack.regs[0], RegType::Scalar(Range::Top));
+        assert_eq!(stack.regs[1], RegType::Scalar(Range::exact(1)));
+        // Uninitialized compare value rejects before the region check.
+        let mut uninit_r0 = VerifierState::initial();
+        uninit_r0.regs[0] = RegType::NotInit;
+        uninit_r0.regs[1] = RegType::Scalar(Range::exact(5));
+        uninit_r0.mark_stack_range(504, 511);
+        assert_eq!(
+            super::check_and_transfer(0, &cmp, &mut uninit_r0, helpers).unwrap_err(),
+            VerifyError::UninitRegister { pc: 0, reg: 0 }
+        );
+        assert_eq!(uninit_r0.regs[0], RegType::NotInit);
+        // Uninitialized stack old value rejects with `r0` untouched.
+        let mut stack_uninit = VerifierState::initial();
+        stack_uninit.regs[0] = RegType::Scalar(Range::exact(5));
+        stack_uninit.regs[1] = RegType::Scalar(Range::exact(1));
+        assert!(matches!(
+            super::check_and_transfer(0, &cmp, &mut stack_uninit, helpers).unwrap_err(),
+            VerifyError::UninitStackRead { .. }
+        ));
+        assert_eq!(stack_uninit.regs[0], RegType::Scalar(Range::exact(5)));
+        let layout = BtfValueLayout {
+            size: 8,
+            members: vec![
+                BtfMemberLayout { offset: 0, size: 4 },
+                BtfMemberLayout { offset: 4, size: 4 },
+            ],
+        };
+        let desc = ebpf_vm::MapDesc {
+            fd: 1,
+            map_type: ebpf_vm::MapType::Hash,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+            initial: std::collections::BTreeMap::new(),
+            name: None,
+            btf_value: Some(layout),
+        };
+        let mut mapped = VerifierState::initial_with_maps(vec![None, Some(desc)]);
+        mapped.regs[0] = RegType::Scalar(Range::exact(5));
+        mapped.regs[1] = RegType::MapPtr { fd: 1, offset: Range::exact(0) };
+        mapped.regs[2] = RegType::Scalar(Range::exact(1));
+        let cross = Insn::Cmpxchg { size: MemSize::W, base: Reg(1), offset: 2, src: Reg(2) };
+        assert_eq!(
+            super::check_and_transfer(0, &cross, &mut mapped, helpers).unwrap_err(),
+            VerifyError::MapMemberOutOfBounds { pc: 0, fd: 1, offset: 2, size: 4, value_size: 8 }
+        );
     }
 
     /// Tail-call transfer: context plus prog-array fd plus scalar index

@@ -393,9 +393,9 @@ impl<'p> Lower<'p> {
     }
 
     /// Emit one atomic RMW (split out of `emit_block` for line length).
-    /// `emit_block` routes only the two atomic variants here; anything
-    /// else is a caller bug, not a user input.
-    fn emit_rmw(&mut self, insn: &SsaInsn) -> Result<(), SsaError> {
+    /// `emit_block` routes only the atomic variants here; anything else
+    /// is a caller bug, not a user input.
+    fn emit_rmw(&mut self, insn: &SsaInsn, pos: usize) -> Result<(), SsaError> {
         match insn {
             SsaInsn::AtomicAdd { size, base, offset, src } => {
                 self.emit_atomic_add(*size, *base, *offset, *src)
@@ -403,6 +403,10 @@ impl<'p> Lower<'p> {
             SsaInsn::FetchAdd { size, base, offset, src, dst } => {
                 self.emit_fetch_add(*size, *base, *offset, *src, *dst)
             }
+            SsaInsn::Xchg { size, base, offset, src, dst } => {
+                self.emit_xchg(*size, *base, *offset, *src, *dst)
+            }
+            SsaInsn::Cmpxchg { .. } => self.emit_cmpxchg(insn, pos),
             _ => unreachable!("non-atomic instruction routed to emit_rmw"),
         }
     }
@@ -698,9 +702,10 @@ impl<'p> Lower<'p> {
                     };
                     self.out.push(Insn::Store { size: *size, base, offset: *offset, src });
                 }
-                insn @ (SsaInsn::AtomicAdd { .. } | SsaInsn::FetchAdd { .. }) => {
-                    self.emit_rmw(insn)?;
-                }
+                SsaInsn::AtomicAdd { .. }
+                | SsaInsn::FetchAdd { .. }
+                | SsaInsn::Xchg { .. }
+                | SsaInsn::Cmpxchg { .. } => self.emit_rmw(insn, start + k)?,
                 SsaInsn::Call { dst, func, args } => {
                     self.emit_call(*dst, *func, *args, start + k)?;
                 }
@@ -1085,6 +1090,8 @@ impl<'p> Lower<'p> {
                 | SsaInsn::Store { .. }
                 | SsaInsn::AtomicAdd { .. }
                 | SsaInsn::FetchAdd { .. }
+                | SsaInsn::Xchg { .. }
+                | SsaInsn::Cmpxchg { .. }
                 | SsaInsn::Call { .. }
                 | SsaInsn::SubCall { .. }
                 | SsaInsn::Br { .. }

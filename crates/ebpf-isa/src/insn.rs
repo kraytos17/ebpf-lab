@@ -671,6 +671,30 @@ pub enum Insn {
         /// Addend on entry, old memory value on exit.
         src: Reg,
     },
+    /// Atomic exchange (`STX` with atomic mode, `BPF_XCHG | BPF_FETCH`).
+    Xchg {
+        /// Access width (`W` or `Dw`; narrower atomics are rejected).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Value stored on entry, old memory value on exit.
+        src: Reg,
+    },
+    /// Atomic compare-exchange (`STX` with atomic mode,
+    /// `BPF_CMPXCHG | BPF_FETCH`): if `*addr == r0` stores `src`;
+    /// `r0` receives the old memory value in both paths.
+    Cmpxchg {
+        /// Access width (`W` or `Dw`; narrower atomics are rejected).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Replacement value register (never clobbered).
+        src: Reg,
+    },
     /// Wide 64-bit immediate load (occupies two slots).
     LoadImm64 {
         /// Destination register.
@@ -725,6 +749,12 @@ impl fmt::Display for Insn {
             }
             Self::FetchAdd { size, base, offset, src } => {
                 write!(f, "{src} = lock *({size} *)({base} + {offset}) += {src}")
+            }
+            Self::Xchg { size, base, offset, src } => {
+                write!(f, "{src} = lock xchg *({size} *)({base} + {offset}), {src}")
+            }
+            Self::Cmpxchg { size, base, offset, src } => {
+                write!(f, "r0 = lock cmpxchg *({size} *)({base} + {offset}), {src}")
             }
             Self::LoadImm64 { dst, imm } => write!(f, "{dst} = {imm:#x}"),
             Self::Jump { op, dst, src, offset, .. } => match op {

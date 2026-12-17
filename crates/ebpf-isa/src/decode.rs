@@ -102,10 +102,11 @@ fn decode_one(raw: RawInsn, rest: &[u8]) -> Result<(Insn, usize), DecodeError> {
             ))
         }
         class::ST | class::STX => {
-            // Atomic mode rides the mode bits (`0xC0`); only `STX` adds
-            // (`imm` exactly `0`/`1`, `W`/`Dw`) have lab semantics: plain
-            // add vs fetch-returning add. Anything else fails here rather
-            // than misdecoding as a plain store.
+            // Atomic mode rides the mode bits (`0xC0`); `STX` atomics on
+            // `W`/`Dw` have lab semantics for `imm` 0 (`AtomicAdd`), 1
+            // (`FetchAdd`), `0xE1` (`Xchg`), and `0xF1` (`Cmpxchg`; the
+            // fetch bit is mandatory for the last two). Anything else
+            // fails here rather than misdecoding as a plain store.
             if raw.opcode & 0xE0 == 0xC0 {
                 let size = MemSize::from_opcode(raw.opcode)?;
                 if klass == class::STX && matches!(size, MemSize::W | MemSize::Dw) {
@@ -121,6 +122,18 @@ fn decode_one(raw: RawInsn, rest: &[u8]) -> Result<(Insn, usize), DecodeError> {
                         1 => {
                             return Ok((
                                 Insn::FetchAdd { size, base, offset: raw.offset, src },
+                                RawInsn::SIZE,
+                            ));
+                        }
+                        0xE1 => {
+                            return Ok((
+                                Insn::Xchg { size, base, offset: raw.offset, src },
+                                RawInsn::SIZE,
+                            ));
+                        }
+                        0xF1 => {
+                            return Ok((
+                                Insn::Cmpxchg { size, base, offset: raw.offset, src },
                                 RawInsn::SIZE,
                             ));
                         }
@@ -214,14 +227,44 @@ mod tests {
     }
 
     #[test]
+    fn decodes_xchg_cmpxchg() {
+        let w = word(0xc3, 0x2a, -8, 0xE1);
+        let dw = word(0xdb, 0x3a, -16, 0xF1);
+        assert_eq!(
+            decode_program(&w).unwrap()[0],
+            Insn::Xchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(2) }
+        );
+        assert_eq!(
+            decode_program(&dw).unwrap()[0],
+            Insn::Cmpxchg { size: MemSize::Dw, base: Reg(10), offset: -16, src: Reg(3) }
+        );
+        // Round-trips through the encoder unchanged.
+        let back = crate::encode_program(&decode_program(&w).unwrap()).unwrap();
+        assert_eq!(back, w);
+        let back = crate::encode_program(&decode_program(&dw).unwrap()).unwrap();
+        assert_eq!(back, dw);
+        assert_eq!(
+            decode_program(&w).unwrap()[0].to_string(),
+            "r2 = lock xchg *(w *)(r10 + -8), r2"
+        );
+        assert_eq!(
+            decode_program(&dw).unwrap()[0].to_string(),
+            "r0 = lock cmpxchg *(dw *)(r10 + -16), r3"
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_atomics() {
-        // Non-add atomic op (`imm` beyond the plain/fetch add flags).
+        // Non-add atomic op (`imm` beyond the four supported immediates).
         let other_op = word(0xdb, 0x3a, -16, 2);
+        // XCHG/CMPXCHG without the mandatory fetch bit.
+        let xchg_no_fetch = word(0xc3, 0x2a, -8, 0xE0);
+        let cmpxchg_no_fetch = word(0xdb, 0x3a, -16, 0xF0);
         // Narrow width (`H` with atomic mode).
         let narrow = word(0xcb, 0x2a, -8, 0);
         // `ST`-class atomic mode (immediate source is never atomic).
         let st_class = word(0xc2, 0x0a, -8, 10);
-        for bytes in [other_op, narrow, st_class] {
+        for bytes in [other_op, xchg_no_fetch, cmpxchg_no_fetch, narrow, st_class] {
             assert!(matches!(
                 decode_program(&bytes).unwrap_err(),
                 DecodeError::UnsupportedAtomic { .. }

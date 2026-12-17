@@ -257,6 +257,17 @@ fn copy_propagate(prog: &mut SsaProgram) -> bool {
     changed
 }
 
+/// Rewrite one value slot from `from` to `to`, returning whether it
+/// changed.
+fn rewrite_slot(slot: &mut SsaValue, from: SsaValue, to: SsaValue) -> bool {
+    if *slot == from {
+        *slot = to;
+        true
+    } else {
+        false
+    }
+}
+
 /// Rewrite value-position uses of `from` to `to` in one instruction.
 /// Returns whether anything changed. `Br` left-hand sides stay values
 /// (lowering cannot emit immediate conditions).
@@ -297,16 +308,13 @@ fn rewrite_uses(insn: &mut SsaInsn, from: SsaValue, to: SsaValue) -> bool {
             changed |= operand(src, from, to);
             changed
         }
-        SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
-            let mut changed = *base == from;
-            if changed {
-                *base = to;
-            }
-            if *src == from {
-                *src = to;
-                changed = true;
-            }
-            changed
+        SsaInsn::AtomicAdd { base, src, .. }
+        | SsaInsn::FetchAdd { base, src, .. }
+        | SsaInsn::Xchg { base, src, .. } => {
+            rewrite_slot(base, from, to) | rewrite_slot(src, from, to)
+        }
+        SsaInsn::Cmpxchg { base, src, cmp, .. } => {
+            rewrite_slot(base, from, to) | rewrite_slot(src, from, to) | rewrite_slot(cmp, from, to)
         }
         SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
             let mut changed = false;
@@ -378,6 +386,8 @@ fn dead_code_eliminate(prog: &mut SsaProgram) -> bool {
                     | SsaInsn::Store { .. }
                     | SsaInsn::AtomicAdd { .. }
                     | SsaInsn::FetchAdd { .. }
+                    | SsaInsn::Xchg { .. }
+                    | SsaInsn::Cmpxchg { .. }
                     | SsaInsn::Call { .. }
                     | SsaInsn::SubCall { .. }
                     | SsaInsn::Br { .. }
@@ -502,9 +512,16 @@ fn for_each_use(insn: &SsaInsn, mut f: impl FnMut(SsaValue)) {
             value(base);
             operand(*src);
         }
-        SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
+        SsaInsn::AtomicAdd { base, src, .. }
+        | SsaInsn::FetchAdd { base, src, .. }
+        | SsaInsn::Xchg { base, src, .. } => {
             value(base);
             value(src);
+        }
+        SsaInsn::Cmpxchg { base, src, cmp, .. } => {
+            value(base);
+            value(src);
+            value(cmp);
         }
         SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
             for arg in args {

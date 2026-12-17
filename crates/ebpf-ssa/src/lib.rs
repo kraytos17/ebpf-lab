@@ -259,6 +259,41 @@ pub enum SsaInsn {
         /// Defined version (old value), if the destination is writable.
         dst: Option<SsaValue>,
     },
+    /// Atomic exchange. Always kept (may fault, reads and writes
+    /// memory, defines the old value) — DCE roots it. `src` is the
+    /// stored value version; `dst` is the defined version of the same
+    /// register (old memory value), or `None` for dropped `r10` writes.
+    Xchg {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer version.
+        base: SsaValue,
+        /// Signed offset from base.
+        offset: i16,
+        /// Stored value version.
+        src: SsaValue,
+        /// Defined version (old value), if the destination is writable.
+        dst: Option<SsaValue>,
+    },
+    /// Atomic compare-exchange. Always kept (may fault, conditionally
+    /// writes memory, defines `r0`) — DCE roots it. `src` is the
+    /// replacement version, `cmp` is the `r0` version before the
+    /// instruction (the compare operand), and `dst` is the fresh `r0`
+    /// version after it (the old memory value; `r0` is never `r10`).
+    Cmpxchg {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer version.
+        base: SsaValue,
+        /// Signed offset from base.
+        offset: i16,
+        /// Replacement value version.
+        src: SsaValue,
+        /// Compare value version (previous `r0`).
+        cmp: SsaValue,
+        /// Defined version (`r0`, old memory value).
+        dst: SsaValue,
+    },
     /// Helper call over the current `r1–r5` versions (all five, even when
     /// the helper ignores some — conservative liveness). Defines a fresh
     /// `r0` only, exactly matching the lab VM (kernel caller-saved
@@ -353,8 +388,9 @@ impl SsaInsn {
             | Self::Call { dst, .. }
             | Self::SubCall { dst, .. }
             | Self::EntryParam { dst, .. }
-            | Self::Phi { dst, .. } => Some(*dst),
-            Self::Load { dst, .. } | Self::FetchAdd { dst, .. } => *dst,
+            | Self::Phi { dst, .. }
+            | Self::Cmpxchg { dst, .. } => Some(*dst),
+            Self::Load { dst, .. } | Self::FetchAdd { dst, .. } | Self::Xchg { dst, .. } => *dst,
             Self::Store { .. }
             | Self::AtomicAdd { .. }
             | Self::Br { .. }
@@ -450,9 +486,16 @@ impl SsaProgram {
                         out.push((pos, *base));
                         Self::push_operand(&mut out, pos, *src);
                     }
-                    SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
+                    SsaInsn::AtomicAdd { base, src, .. }
+                    | SsaInsn::FetchAdd { base, src, .. }
+                    | SsaInsn::Xchg { base, src, .. } => {
                         out.push((pos, *base));
                         out.push((pos, *src));
+                    }
+                    SsaInsn::Cmpxchg { base, src, cmp, .. } => {
+                        out.push((pos, *base));
+                        out.push((pos, *src));
+                        out.push((pos, *cmp));
                     }
                     SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => {
                         for arg in args {

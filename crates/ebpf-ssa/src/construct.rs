@@ -582,6 +582,48 @@ impl<'a> Builder<'a> {
                         dst: Some(v),
                     });
                 }
+                Insn::Xchg { size, base, offset, src } => {
+                    // Same shape as `FetchAdd`: `r10` keeps its type so
+                    // no version is defined; any other register gets a
+                    // fresh version holding the old memory value.
+                    if src.is_frame_ptr() {
+                        let base = self.read(block, base);
+                        let src = self.read(block, src);
+                        self.bodies[block.index()].push(SsaInsn::Xchg {
+                            size,
+                            base,
+                            offset,
+                            src,
+                            dst: None,
+                        });
+                        continue;
+                    }
+                    let base = self.read(block, base);
+                    let old = self.read(block, src);
+                    self.define(block, src, |v| SsaInsn::Xchg {
+                        size,
+                        base,
+                        offset,
+                        src: old,
+                        dst: Some(v),
+                    });
+                }
+                Insn::Cmpxchg { size, base, offset, src } => {
+                    // `r0` is both the compare input (`cmp`) and the
+                    // old-value output (`dst`), so read the current `r0`
+                    // version before defining the fresh one.
+                    let base = self.read(block, base);
+                    let src = self.read(block, src);
+                    let cmp = self.read(block, Reg(0));
+                    self.define(block, Reg(0), |v| SsaInsn::Cmpxchg {
+                        size,
+                        base,
+                        offset,
+                        src,
+                        cmp,
+                        dst: v,
+                    });
+                }
                 Insn::Jump { width, op, dst, src, .. } => {
                     // Targets come from CFG edges (lowering recomputes
                     // offsets); the `unreachable!` arms mirror cfg's own
@@ -765,9 +807,16 @@ mod tests {
                     used.push(*base);
                     used.extend(operand_value(*src));
                 }
-                SsaInsn::AtomicAdd { base, src, .. } | SsaInsn::FetchAdd { base, src, .. } => {
+                SsaInsn::AtomicAdd { base, src, .. }
+                | SsaInsn::FetchAdd { base, src, .. }
+                | SsaInsn::Xchg { base, src, .. } => {
                     used.push(*base);
                     used.push(*src);
+                }
+                SsaInsn::Cmpxchg { base, src, cmp, .. } => {
+                    used.push(*base);
+                    used.push(*src);
+                    used.push(*cmp);
                 }
                 SsaInsn::Call { args, .. } | SsaInsn::SubCall { args, .. } => used.extend(*args),
                 SsaInsn::Phi { dst: _, inputs } => used.extend(inputs.iter().map(|&(_, v)| v)),

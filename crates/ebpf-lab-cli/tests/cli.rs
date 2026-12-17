@@ -97,6 +97,21 @@ fn verify_and_run_atomic_add() {
 }
 
 #[test]
+fn disasm_shows_xchg_cmpxchg() {
+    let out = run_ok(&["disasm", &fixture("atomic_xchg_cmpxchg.bin").to_string_lossy()]);
+    assert!(out.contains("lock xchg"), "out: {out}");
+    assert!(out.contains("lock cmpxchg"), "out: {out}");
+}
+
+#[test]
+fn verify_and_run_xchg_cmpxchg() {
+    let out = run_ok(&["verify", &fixture("atomic_xchg_cmpxchg.bin").to_string_lossy()]);
+    assert!(out.contains("verified:"), "out: {out}");
+    let out = run_ok(&["run", &fixture("atomic_xchg_cmpxchg.bin").to_string_lossy()]);
+    assert!(out.contains("exit: 208"), "out: {out}");
+}
+
+#[test]
 fn disasm_shows_fetch_add() {
     let out = run_ok(&["disasm", &fixture("fetch_add.o").to_string_lossy()]);
     assert!(out.contains("lock "), "out: {out}");

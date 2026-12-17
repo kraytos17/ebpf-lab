@@ -134,9 +134,9 @@ const fn regs_byte(dst: Reg, src: Reg) -> u8 {
     (src.0 << 4) | dst.0
 }
 
-/// Encode one `STX` atomic (`AtomicAdd`/`FetchAdd`, split out of
-/// `encode_one` for line length): the opcode encodes the width, the
-/// immediate the plain/fetch flag.
+/// Encode one `STX` atomic (`AtomicAdd`/`FetchAdd`/`Xchg`/`Cmpxchg`,
+/// split out of `encode_one` for line length): the opcode encodes the
+/// width, the immediate the operation.
 fn encode_atomic(
     size: MemSize,
     base: Reg,
@@ -211,6 +211,14 @@ fn encode_one(insn: &Insn, pc: usize, out: &mut Vec<RawInsn>) -> Result<(), Enco
         Insn::FetchAdd { size, base, offset, src } => {
             // Same opcodes, but the fetch flag sets the immediate to one.
             encode_atomic(size, base, offset, src, 1, pc, out)?;
+        }
+        Insn::Xchg { size, base, offset, src } => {
+            // `BPF_XCHG | BPF_FETCH`.
+            encode_atomic(size, base, offset, src, 0xE1, pc, out)?;
+        }
+        Insn::Cmpxchg { size, base, offset, src } => {
+            // `BPF_CMPXCHG | BPF_FETCH`.
+            encode_atomic(size, base, offset, src, 0xF1, pc, out)?;
         }
         Insn::LoadImm64 { dst, imm } => {
             // Mirror `decode_one`: low half here, high half next slot.
@@ -485,6 +493,9 @@ mod tests {
             ),
             (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
                 |(size, base, src, off)| { Insn::FetchAdd { size, base, offset: off, src } }
+            ),
+            (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
+                |(size, base, src, off)| { Insn::Cmpxchg { size, base, offset: off, src } }
             ),
             (arb_width(), arb_jump_op(), arb_reg(), any::<i16>()).prop_map(
                 |(width, op, dst, off)| {

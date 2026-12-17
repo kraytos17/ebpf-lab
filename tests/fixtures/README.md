@@ -29,6 +29,7 @@ the raw decoder).
 | `helper_ktime.bin` | 2 | `call 5; exit` | nondet | Typed helper `bpf_ktime_get_ns` (v0.6) |
 | `helper_printk.bin` | 3 | `call 6; mov r0, 0; exit` | 0 | `bpf_trace_printk` returns `Top`, exit pinned (v0.7) |
 | `atomic_add.bin` | 8 | `stw [r10-8], 10; xaddw [r10-8], r2(5); stdw [r10-16], 100; xadddw [r10-16], r3(23); ldxdw r0, [r10-16]; exit` | 123 | Atomic read-modify-write: W wraps, DW adds, verifier requires initialized old value + addend |
+| `atomic_xchg_cmpxchg.bin` | 14 | `stw [r10-8], 10; mov r2, 5; xchgw [r10-8], r2; ldxw r3, [r10-8]; mov r0, r3; mov r5, 99; cmpxchgw [r10-8], r5; ldxw r4, [r10-8]; cmpxchgw [r10-8], r2; ldxw r6, [r10-8]; mov r0, r2; add r0, r4; add r0, r6; exit` | 208 | XCHG/CMPXCHG W: swap, compare-success swap, compare-fail no-store; verifier treats both as stack read+write |
 | `map_hash_lookup.bin` | 8 slots (7 insns) | `ldimm r1, 1; r2 = r10-8; stw [r10-8], 1; call 1; stxdw [r10-16], r0; exit` | ptr (`0x30000`) | Hash lookup hit → `MapPtr`, scratch pointer saved (v0.7) |
 | `map_array_update.bin` | 11 slots (10 insns) | `ldimm r1, 2; key@r10-8 = 0; val@r10-16 = 42; r4 = 0; call 2; exit` | 0 | Array update success path (v0.7) |
 | `map_bad_fd.bin` | 7 slots (6 insns) | `ldimm r1, 99; call 1; exit` | ❌ `BadMapFd` (fd 99) | Unknown-fd rejection (v0.7) |

@@ -105,6 +105,30 @@ pub enum ExecInsn {
         /// Addend on entry, old value on exit.
         src: Reg,
     },
+    /// Atomic exchange: stores `src` and clobbers `src` with the old
+    /// memory value (writes to `r10` ignored, mirroring `FetchAdd`).
+    Xchg {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Replacement on entry, old value on exit.
+        src: Reg,
+    },
+    /// Atomic compare-exchange: compares memory against `r0`, stores
+    /// `src` on equality, and clobbers `r0` with the old memory value.
+    Cmpxchg {
+        /// Access width (`W` or `Dw`).
+        size: MemSize,
+        /// Base pointer register.
+        base: Reg,
+        /// Signed offset from base.
+        offset: i16,
+        /// Replacement value register (never clobbered).
+        src: Reg,
+    },
     /// Wide 64-bit immediate load.
     LoadImm64 {
         /// Destination register.
