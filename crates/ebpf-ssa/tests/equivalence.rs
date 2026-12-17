@@ -205,6 +205,50 @@ fn fetch_add_agrees() {
     assert!(same_outcome(&actual, &expected), "{actual:?} != {expected:?}");
 }
 
+/// Xchg/Cmpxchg through the optimizer: both atomic ops are DCE roots,
+/// the `r0` compare/output versions stay threaded, and lowering places
+/// the compare value in physical `r0` without clobbering live homes.
+#[test]
+fn xchg_cmpxchg_agree() {
+    use ebpf_isa::insn::{Insn, MemSize, Reg};
+    use ebpf_isa::{AluOp, Operand, Width};
+    let mov = |dst: Reg, src: Operand| Insn::Alu { width: Width::B64, op: AluOp::Mov, dst, src };
+    let add = |dst: Reg, src: Reg| Insn::Alu {
+        width: Width::B64,
+        op: AluOp::Add,
+        dst,
+        src: Operand::Reg(src),
+    };
+    // `stw [r10-8], 10; mov r2, 5; xchgw [r10-8], r2; ldxw r3, [r10-8];
+    //  mov r0, r3; mov r5, 99; cmpxchgw [r10-8], r5; ldxw r4, [r10-8];
+    //  cmpxchgw [r10-8], r2; ldxw r6, [r10-8]; mov r0, r2; add r0, r4;
+    //  add r0, r6; exit`
+    let insns = vec![
+        Insn::Store { size: MemSize::W, base: Reg(10), offset: -8, src: Operand::Imm(10) },
+        mov(Reg(2), Operand::Imm(5)),
+        Insn::Xchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(2) },
+        Insn::Load { size: MemSize::W, dst: Reg(3), base: Reg(10), offset: -8 },
+        mov(Reg(0), Operand::Reg(Reg(3))),
+        mov(Reg(5), Operand::Imm(99)),
+        Insn::Cmpxchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(5) },
+        Insn::Load { size: MemSize::W, dst: Reg(4), base: Reg(10), offset: -8 },
+        Insn::Cmpxchg { size: MemSize::W, base: Reg(10), offset: -8, src: Reg(2) },
+        Insn::Load { size: MemSize::W, dst: Reg(6), base: Reg(10), offset: -8 },
+        mov(Reg(0), Operand::Reg(Reg(2))),
+        add(Reg(0), Reg(4)),
+        add(Reg(0), Reg(6)),
+        Insn::Exit,
+    ];
+    let cfg = ebpf_cfg::build_cfg(&insns).unwrap();
+    let expected = Vm::new(insns.clone()).run(STEPS);
+    assert_eq!(expected, Ok(208));
+    let mut prog = ebpf_ssa::build_ssa(&insns, &cfg, &[]).unwrap();
+    ebpf_ssa::optimize(&mut prog);
+    let (lowered, _) = ebpf_ssa::lower(&prog).expect("xchg/cmpxchg program lowers");
+    let actual = Vm::new(lowered).run(STEPS);
+    assert!(same_outcome(&actual, &expected), "{actual:?} != {expected:?}");
+}
+
 /// Hand-built two-function program: main calls the leaf twice, the leaf
 /// spills its argument through the frame and returns it incremented.
 /// The first oracle case exercising the VM call-frame path through the

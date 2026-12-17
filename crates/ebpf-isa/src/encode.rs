@@ -494,6 +494,8 @@ mod tests {
             (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
                 |(size, base, src, off)| { Insn::FetchAdd { size, base, offset: off, src } }
             ),
+            (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>())
+                .prop_map(|(size, base, src, off)| { Insn::Xchg { size, base, offset: off, src } }),
             (arb_atomic_size(), arb_reg(), arb_reg(), any::<i16>()).prop_map(
                 |(size, base, src, off)| { Insn::Cmpxchg { size, base, offset: off, src } }
             ),

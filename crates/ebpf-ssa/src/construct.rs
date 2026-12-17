@@ -598,6 +598,7 @@ impl<'a> Builder<'a> {
                         });
                         continue;
                     }
+
                     let base = self.read(block, base);
                     let old = self.read(block, src);
                     self.define(block, src, |v| SsaInsn::Xchg {

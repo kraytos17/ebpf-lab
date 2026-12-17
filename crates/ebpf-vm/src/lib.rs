@@ -1149,6 +1149,60 @@ impl Vm {
                     Err(e) => StepResult::Error(VmError::Memory(e)),
                 }
             }
+            ExecInsn::Xchg { size, base, offset, src } => {
+                let addr = self.regs[base].wrapping_add(i64::from(offset));
+                // Same RMW region path as `FetchAdd`, then the old value
+                // lands in `src` (narrowed like the sum: `W` zero-extends).
+                // A fault leaves `src` untouched.
+                let outcome = (|| {
+                    let old = self.memory.load(addr, size)?;
+                    self.memory.store(addr, size, self.regs[src])?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let fetched = if size == MemSize::Dw { old } else { i64::from(old as u32) };
+                    if !src.is_frame_ptr() {
+                        self.regs[src] = fetched;
+                    }
+                    Ok(())
+                })();
+                match outcome {
+                    Ok(()) => {
+                        self.pc += 1;
+                        StepResult::Continue
+                    }
+                    Err(e) => StepResult::Error(VmError::Memory(e)),
+                }
+            }
+            ExecInsn::Cmpxchg { size, base, offset, src } => {
+                let addr = self.regs[base].wrapping_add(i64::from(offset));
+                // Read the replacement before any write to `r0` (so
+                // `src == r0` stores the compare value, matching kernel
+                // operand order). Compare is low-word for `W`; the old
+                // value lands in `r0` in both paths, zero-extended for
+                // `W`. A fault leaves `r0` and memory untouched.
+                let replacement = self.regs[src];
+                let outcome = (|| {
+                    let old = self.memory.load(addr, size)?;
+                    let expected = self.regs[Reg(0)];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let (equal, fetched) = if size == MemSize::Dw {
+                        (old == expected, old)
+                    } else {
+                        (old as u32 == expected as u32, i64::from(old as u32))
+                    };
+                    if equal {
+                        self.memory.store(addr, size, replacement)?;
+                    }
+                    Ok(fetched)
+                })();
+                match outcome {
+                    Ok(fetched) => {
+                        self.regs[Reg(0)] = fetched;
+                        self.pc += 1;
+                        StepResult::Continue
+                    }
+                    Err(e) => StepResult::Error(VmError::Memory(e)),
+                }
+            }
             ExecInsn::JumpReg { width, op, dst, src, target } => {
                 if op == JumpOp::Always {
                     self.pc = target as usize;
@@ -1443,6 +1497,143 @@ mod tests {
         assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
         // Reading never-written stack faults like `Load`.
         let uninit = [w(0xb7, 1, 0, 0, 1), w(0xc3, 10, 1, -8, 0), w(0x95, 0, 0, 0, 0)];
+        assert!(matches!(
+            run_asm(&uninit),
+            Err(VmError::Memory(MemError::UninitializedRead { .. }))
+        ));
+    }
+
+    #[test]
+    fn xchg_word_swaps_and_zero_extends() {
+        use crate::memory::MemError;
+        // `stw [r10-8], -1; mov r2, 5; xchgw [r10-8], r2` leaves 5 in
+        // memory and the old word (zero-extended) in `r2`.
+        let mem = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 2, 0, 0, 5),
+            w(0xc3, 10, 2, -8, 0xE1),
+            w(0x61, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&mem), Ok(5));
+        let old = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 2, 0, 0, 5),
+            w(0xc3, 10, 2, -8, 0xE1),
+            w(0xbf, 0, 2, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&old), Ok(0xFFFF_FFFF));
+        // Faults leave `src` untouched (parity with `FetchAdd`): a
+        // misaligned address faults with `Misaligned`, never writing.
+        let misaligned = [
+            w(0x62, 10, 0, -8, 1),
+            w(0xb7, 2, 0, 0, 5),
+            w(0xc3, 10, 2, -7, 0xE1),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        let uninit = [w(0xb7, 2, 0, 0, 5), w(0xc3, 10, 2, -8, 0xE1), w(0x95, 0, 0, 0, 0)];
+        assert!(matches!(
+            run_asm(&uninit),
+            Err(VmError::Memory(MemError::UninitializedRead { .. }))
+        ));
+    }
+
+    #[test]
+    fn xchg_dword_swaps() {
+        let mem = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 2, 0, 0, 7),
+            w(0xdb, 10, 2, -16, 0xE1),
+            w(0x79, 0, 10, -16, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&mem), Ok(7));
+        let old = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 2, 0, 0, 7),
+            w(0xdb, 10, 2, -16, 0xE1),
+            w(0xbf, 0, 2, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&old), Ok(100));
+    }
+
+    #[test]
+    fn cmpxchg_swaps_on_equal_and_reports_old() {
+        // Memory 100, compare `r0` = 100, replacement 7: swap happens,
+        // `r0` gets old 100; exit = 7 (memory) + 100 (old).
+        let prog = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 0, 0, 0, 100),
+            w(0xb7, 1, 0, 0, 7),
+            w(0xdb, 10, 1, -16, 0xF1),
+            w(0xbf, 3, 0, 0, 0),
+            w(0x79, 0, 10, -16, 0),
+            w(0x0f, 0, 3, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(107));
+    }
+
+    #[test]
+    fn cmpxchg_mismatch_leaves_memory_and_returns_old() {
+        // Compare `r0` = 5 against memory 100: no store, `r0` gets old
+        // 100; exit = 100 (unchanged memory) + 100 (old).
+        let prog = [
+            w(0x7a, 10, 0, -16, 100),
+            w(0xb7, 0, 0, 0, 5),
+            w(0xb7, 1, 0, 0, 7),
+            w(0xdb, 10, 1, -16, 0xF1),
+            w(0xbf, 3, 0, 0, 0),
+            w(0x79, 0, 10, -16, 0),
+            w(0x0f, 0, 3, 0, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&prog), Ok(200));
+    }
+
+    #[test]
+    fn cmpxchg_word_compares_low32_and_zero_extends_old() {
+        // Memory word `-1`, `r0` sign-extended `-1`: low words match,
+        // so the swap happens and `r0` receives the zero-extended old.
+        let ret = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 0, 0, 0, -1),
+            w(0xb7, 1, 0, 0, 42),
+            w(0xc3, 10, 1, -8, 0xF1),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&ret), Ok(0xFFFF_FFFF));
+        let mem = [
+            w(0x62, 10, 0, -8, -1),
+            w(0xb7, 0, 0, 0, -1),
+            w(0xb7, 1, 0, 0, 42),
+            w(0xc3, 10, 1, -8, 0xF1),
+            w(0x61, 0, 10, -8, 0),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert_eq!(run_asm(&mem), Ok(42));
+    }
+
+    #[test]
+    fn cmpxchg_fault_parity_with_store() {
+        use crate::memory::MemError;
+        let misaligned = [
+            w(0x62, 10, 0, -8, 1),
+            w(0xb7, 0, 0, 0, 1),
+            w(0xb7, 1, 0, 0, 2),
+            w(0xc3, 10, 1, -7, 0xF1),
+            w(0x95, 0, 0, 0, 0),
+        ];
+        assert!(matches!(run_asm(&misaligned), Err(VmError::Memory(MemError::Misaligned { .. }))));
+        let uninit = [
+            w(0xb7, 0, 0, 0, 0),
+            w(0xb7, 1, 0, 0, 2),
+            w(0xc3, 10, 1, -8, 0xF1),
+            w(0x95, 0, 0, 0, 0),
+        ];
         assert!(matches!(
             run_asm(&uninit),
             Err(VmError::Memory(MemError::UninitializedRead { .. }))

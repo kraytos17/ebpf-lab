@@ -142,6 +142,7 @@ fn decode_one(raw: RawInsn, rest: &[u8]) -> Result<(Insn, usize), DecodeError> {
                 }
                 return Err(DecodeError::UnsupportedAtomic { opcode: raw.opcode, imm: raw.imm });
             }
+
             let size = MemSize::from_opcode(raw.opcode)?;
             let src = if klass == class::ST {
                 Operand::Imm(raw.imm)

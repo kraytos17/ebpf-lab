@@ -443,6 +443,141 @@ impl<'p> Lower<'p> {
         Ok(())
     }
 
+    /// Emit one atomic exchange. Same home-coalescing shape as
+    /// [`emit_fetch_add`](Self::emit_fetch_add): when the stored value
+    /// and result versions share a home, a single `Xchg` suffices;
+    /// otherwise the stored value moves into the result home first.
+    fn emit_xchg(
+        &mut self,
+        size: MemSize,
+        base: SsaValue,
+        offset: i16,
+        src: SsaValue,
+        dst: Option<SsaValue>,
+    ) -> Result<(), SsaError> {
+        let base = self.require_home(base)?;
+        let value = self.require_home(src)?;
+        let Some(result) = dst.map(|v| self.require_home(v)).transpose()? else {
+            // Dropped `r10` write: the fault is still observable, so the
+            // RMW emits against the stored value's home.
+            self.out.push(Insn::Xchg { size, base, offset, src: value });
+            return Ok(());
+        };
+        if result != value {
+            self.out.push(Insn::Alu {
+                width: Width::B64,
+                op: AluOp::Mov,
+                dst: result,
+                src: Operand::Reg(value),
+            });
+        }
+
+        self.out.push(Insn::Xchg { size, base, offset, src: result });
+        Ok(())
+    }
+
+    /// Emit a 64-bit register move (the fixed-`r0` cmpxchg shuffle).
+    fn emit_reg_mov(&mut self, dst: Reg, src: Reg) {
+        self.out.push(Insn::Alu { width: Width::B64, op: AluOp::Mov, dst, src: Operand::Reg(src) });
+    }
+
+    /// First scratch register free at `pos` (not `r0`, not a live home,
+    /// not in `reserved`). Refuses with `OutOfRegisters` when pressure
+    /// leaves none.
+    fn scratch_reg(&self, pos: usize, reserved: &[Reg]) -> Result<Reg, SsaError> {
+        let live = self.live_homes_at(pos);
+        POOL.into_iter()
+            .chain([Reg(1)])
+            .find(|r| *r != Reg(0) && !live.contains(r) && !reserved.contains(r))
+            .ok_or(SsaError::OutOfRegisters)
+    }
+
+    /// Prepare the `base`/`src` operand registers for `Cmpxchg`, whose
+    /// compare input must sit in physical `r0`.
+    ///
+    /// Returns `(base_reg, src_reg, save)` after emitting any moves
+    /// needed: an operand homed to `r0` is copied to a scratch register
+    /// (its old `r0` value is consumed by this instruction), and a live
+    /// occupant of `r0` (only possible when neither operand collides) is
+    /// saved to a scratch register for the caller to restore after the
+    /// result move. Allocation gives simultaneously live versions
+    /// distinct homes, so at most one operand is `r0`, and `dst_home`
+    /// cannot be `r0` while a live occupant needs restoring.
+    fn relocate_cmpxchg_operands(
+        &mut self,
+        pos: usize,
+        homes: [Reg; 4],
+        cmp_home: Reg,
+    ) -> Result<(Reg, Reg, Option<Reg>), SsaError> {
+        let [base_home, src_home, _, dst_home] = homes;
+        if cmp_home == Reg(0) {
+            return Ok((base_home, src_home, None));
+        }
+        // `dst_home` may repeat a home ending at `pos` (or be outside the
+        // pool entirely: `Pinned` pseudos), so dedupe before reserving.
+        let mut reserved = vec![base_home, src_home, cmp_home, dst_home];
+        reserved.sort_by_key(|r| r.0);
+        reserved.dedup();
+        let mut base_emit = base_home;
+        let mut src_emit = src_home;
+        let mut moved_operand = false;
+        if base_home == Reg(0) {
+            let t = self.scratch_reg(pos, &reserved)?;
+            self.emit_reg_mov(t, Reg(0));
+            base_emit = t;
+            moved_operand = true;
+        } else if src_home == Reg(0) {
+            let t = self.scratch_reg(pos, &reserved)?;
+            self.emit_reg_mov(t, Reg(0));
+            src_emit = t;
+            moved_operand = true;
+        }
+        let save = if !moved_operand && self.live_homes_at(pos).contains(&Reg(0)) {
+            let t = self.scratch_reg(pos, &reserved)?;
+            self.emit_reg_mov(t, Reg(0));
+            Some(t)
+        } else {
+            None
+        };
+        Ok((base_emit, src_emit, save))
+    }
+
+    /// Emit one atomic compare-exchange against physical `r0`: place
+    /// `cmp` in `r0` (relocating operands or saving a live occupant via
+    /// [`relocate_cmpxchg_operands`](Self::relocate_cmpxchg_operands)),
+    /// emit the instruction, move the result out of `r0` when `dst` is
+    /// homed elsewhere, then restore any saved occupant.
+    fn emit_cmpxchg(&mut self, insn: &SsaInsn, pos: usize) -> Result<(), SsaError> {
+        let SsaInsn::Cmpxchg { size, base, offset, src, cmp, dst } = *insn else {
+            unreachable!("non-cmpxchg instruction routed to emit_cmpxchg");
+        };
+        let base_home = self.require_home(base)?;
+        let src_home = self.require_home(src)?;
+        let cmp_home = self.require_home(cmp)?;
+        // An unobservable result has no allocation home: the VM still
+        // writes physical `r0`, but no post-instruction move is needed.
+        let dst_home = self.home_of(dst);
+        let fallback = dst_home.unwrap_or(Reg(0));
+        let (base_emit, src_emit, save) = self.relocate_cmpxchg_operands(
+            pos,
+            [base_home, src_home, cmp_home, fallback],
+            cmp_home,
+        )?;
+        if cmp_home != Reg(0) {
+            self.emit_reg_mov(Reg(0), cmp_home);
+        }
+        self.out.push(Insn::Cmpxchg { size, base: base_emit, offset, src: src_emit });
+        if let Some(home) = dst_home
+            && home != Reg(0)
+        {
+            self.emit_reg_mov(home, Reg(0));
+        }
+        if let Some(saved) = save {
+            self.emit_reg_mov(Reg(0), saved);
+        }
+        Ok(())
+    }
+
     /// Drive the whole lowering run, returning the instructions plus
     /// the renumbered subprogram call sites (empty for call-free
     /// programs) in output order.

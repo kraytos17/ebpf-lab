@@ -249,6 +249,8 @@ fn lower_one(i: usize, insn: &Insn, slots: &[u32], rev: &[usize]) -> ExecInsn {
         Insn::FetchAdd { size, base, offset, src } => {
             ExecInsn::FetchAdd { size, base, offset, src }
         }
+        Insn::Xchg { size, base, offset, src } => ExecInsn::Xchg { size, base, offset, src },
+        Insn::Cmpxchg { size, base, offset, src } => ExecInsn::Cmpxchg { size, base, offset, src },
         Insn::LoadImm64 { dst, imm } => ExecInsn::LoadImm64 { dst, imm },
         Insn::Jump { width, op, dst, src, offset } => {
             let target = match resolve(i, offset, slots, rev) {
